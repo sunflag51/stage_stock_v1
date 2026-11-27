@@ -204,7 +204,9 @@ function draw(){
 new ResizeObserver(draw).observe(canvas);draw();
 </script>
 """
+overview = st.container()
 if len(d) < 50:
+    overview.warning("自動判定　判定保留｜第2ステージの判定に必要な日足は220本です。")
     st.info(f"{symbol} の {day} までの日足は {len(d)} 本です。取得できた日足を下に表示します。通常の分析画面は50本、第2ステージの判定は220本から利用できます。")
     show_price_chart(d, None, None, us)
     retry_price()
@@ -349,25 +351,89 @@ if us:
     except Exception: fx=None
     if fx: st.caption(f"換算 1ドル＝{fx:.2f}円")
     else: st.warning("ドル円を取得できません。株数を計算するには手入力してください。")
-st.subheader("取引計画と見送り理由")
-method=st.radio("手法",["押し目","カップ上抜け"],horizontal=True)
-currency="ドル" if us else "円"
-prefix=str((key,str(day),method))
-entry=st.number_input("想定買値（"+currency+"）",min_value=.0001,value=float(r.Close),format="%.4f",key=prefix+"e")
-stop=st.number_input("撤退候補（"+currency+"・編集可）",min_value=.0001,value=float(p["lower"] if p and method!="押し目" else d.Low.tail(10).min()),format="%.4f",key=prefix+"s")
-cap=st.number_input("追いかけない買値上限（0＝未設定）",0.,value=0.,key=prefix+"c")
-qty=size(entry,stop,fx,budget,risk,unit) if fx else 0
-signal=pull if method=="押し目" else handle
-reason=(stage_text if not stage else "撤退価格を確認" if entry<=stop else "買値上限超過" if cap and entry>cap else
-        signal if signal not in ("反発確認","上抜け確認") else "換算待ち" if not fx else "資金・損失枠不足" if qty==0 else "買い検討条件達成")
+def assess_method(method, signal, entry, stop, cap, qty):
+    close = f"{r.Close:.2f}{currency}"
+    if not ready:
+        return "判定保留", f"日足は{len(d)}本です。第2ステージの判定には220本必要です。"
+    if not stage:
+        failed = []
+        if r.Close <= r.MA200:
+            failed.append("終値が200日線以下")
+        if r.MA50 <= r.MA200:
+            failed.append("50日線が200日線以下")
+        if r.MA200 <= d.MA200.iloc[-21]:
+            failed.append("200日線が20営業日前以下")
+        return "見送り", "第2ステージの条件外です。" + "、".join(failed) + "。"
+
+    if method == "押し目":
+        if signal == "接近待ち":
+            return "待ち", f"上向きの20日線か谷を結ぶ線への接近条件（安値が線の±{band:g}％以内、終値が線以上）がそろっていません。"
+        support = "・".join(name for name, hit in (("20日線", mhit), ("谷を結ぶ線", lhit)) if hit)
+        threshold = f"{d.High.iloc[-2]:.2f}{currency}"
+        if signal == "接近・反発待ち":
+            return "監視", f"{support}に接近しました。終値{close}が前日の高値{threshold}を超える反発を待ちます。"
+        confirmed = f"{support}に接近し、終値{close}が前日の高値{threshold}を超えました。"
+    else:
+        if signal == "形状待ち":
+            return "待ち", "カップと取っ手の形がまだそろっていません。"
+        if signal == "下限割れ":
+            return "待ち", f"終値{close}が取っ手の下限{p['lower']:.2f}{currency}を割りました。次の形が整うのを待ちます。"
+        level = max(p["upper"], p["rim"])
+        if signal in ("取っ手候補", "圧縮・監視", "取っ手上限のみ突破"):
+            return "監視", f"{signal}。終値{close}が上抜け水準{level:.2f}{currency}を超えるか確認します。"
+        confirmed = f"終値{close}が取っ手上限とカップ左側の高値の両方（上抜け水準{level:.2f}{currency}）を超えました。"
+
+    if signal not in ("反発確認", "上抜け確認"):
+        return "判定保留", f"手法の状態「{signal}」に対応する判定がありません。"
+    if entry <= stop:
+        return "見送り", confirmed + " 想定買値が撤退価格以下のため、損失幅を設定できません。"
+    if cap and entry > cap:
+        return "見送り", confirmed + " 想定買値が設定した買値上限を超えています。"
+    if not fx:
+        return "判定保留", confirmed + " ドル円が取得できず、購入可能な株数を計算できません。"
+    if qty < unit:
+        return "見送り", confirmed + " 設定した現金・許容損失では最低売買単位を確保できません。"
+    return "購入条件成立", confirmed + " 想定買値・撤退価格・資金の条件も満たしています。"
+
+
+currency = "ドル" if us else "円"
+methods = ("押し目", "カップ上抜け")
+signals = (pull, handle)
+plans = {}
+with st.expander("取引計画の設定（必要な場合だけ変更）"):
+    st.caption("想定買値の初期値は分析日の終値です。撤退価格の初期値は押し目が直近10営業日の安値、カップ候補がある場合は取っ手の下限です。")
+    tabs = st.tabs(methods)
+    for method, signal, tab in zip(methods, signals, tabs):
+        with tab:
+            prefix = str((key, str(day), method))
+            entry = st.number_input("想定買値（"+currency+"）",min_value=.0001,value=float(r.Close),format="%.4f",key=prefix+"e")
+            default_stop = p["lower"] if method == "カップ上抜け" and p else d.Low.tail(10).min()
+            stop = st.number_input("撤退候補（"+currency+"・編集可）",min_value=.0001,value=float(default_stop),format="%.4f",key=prefix+"s")
+            cap = st.number_input("追いかけない買値上限（0＝未設定）",0.,value=0.,key=prefix+"c")
+            qty = size(entry, stop, fx, budget, risk, unit) if fx else 0
+            choice, reason = assess_method(method, signal, entry, stop, cap, qty)
+            plans[method] = (choice, reason, entry, stop, cap, qty)
+
+# If the two methods tie, use the pullback plan first, matching their display order.
+priority = ["購入条件成立", "監視", "判定保留", "見送り", "待ち"]
+method = min(methods, key=lambda name: priority.index(plans[name][0]))
+choice, reason, entry, stop, cap, qty = plans[method]
+with overview:
+    st.subheader(f"自動判定　{choice}")
+    st.write(reason if not stage else f"**{method}**　{reason}")
+    with st.expander("押し目とカップ上抜けの判定内訳"):
+        for name, (label, detail, *_) in plans.items():
+            st.write(f"**{name}：{label}**　{detail}")
+        st.caption("総合表示の優先順は、購入条件成立 → 監視 → 判定保留 → 見送り → 待ち。同順位の取引計画は押し目を先に表示します。")
+    st.caption("分析日の終値までのデータと設定した資金条件による判定です。RSとその20日平均は、市場と比べた強さを確認する参考表示です。")
+
+st.subheader(f"自動判定に対応する取引計画（{method}）")
 target=entry+mult*(entry-stop) if entry>stop else None
 loss=qty*(entry-stop) if entry>stop else None
-st.write(f"**判定：{reason}**")
 if target and fx:
-    st.write(f"想定 {qty:,}株　｜　予定損失 {loss:,.2f}{currency}（{loss*fx:,.0f}円）　｜　目標 {target:,.2f}{currency}")
+    st.write(f"想定買値 {entry:,.2f}{currency}　｜　撤退候補 {stop:,.2f}{currency}　｜　想定 {qty:,}株　｜　予定損失 {loss:,.2f}{currency}（{loss*fx:,.0f}円）　｜　目標 {target:,.2f}{currency}")
 st.caption("基準日の引け後の仮計画。実際の約定価格・手数料・為替で損益は変わります。目標は設定倍率からの試算です。")
-choice=st.radio("自分の判断",["監視","買い候補","見送り"],horizontal=True,key=prefix+"j")
-note=st.text_input("次に確認する条件・見送り理由",key=prefix+"n")
+note = st.text_input("メモ（任意）", key=str((key, str(day), "note")))
 db=Path(__file__).with_name("plans.sqlite3")
 with sqlite3.connect(db) as conn:
     conn.execute("CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
@@ -377,7 +443,7 @@ with sqlite3.connect(db) as conn:
         conn.execute("INSERT OR IGNORE INTO observations VALUES (?,?,?,?,?)",(symbol,str(day),0,observed_method,status))
     history=pd.read_sql_query("SELECT day AS 日付, method AS 手法, result AS 判定 FROM observations WHERE symbol=? AND demo=? AND day<=? ORDER BY day DESC",conn,params=(symbol,0,str(day)))
     if st.button("この日の計画を追記保存"):
-        record=dict(基準日=str(day),銘柄=symbol,市場=market,架空データ=False,手法=method,判断=choice,理由=reason,メモ=note,段階=stage_text,押し目=pull,カップ=handle,買値=entry,上限=cap,撤退=stop,目標=target,株数=qty,資金=budget,許容損失率=risk,換算=fx,接近幅=band)
+        record=dict(基準日=str(day),銘柄=symbol,市場=market,架空データ=False,手法=method,判断=choice,判断元="自動判定",理由=reason,メモ=note,段階=stage_text,押し目=pull,カップ=handle,買値=entry,上限=cap,撤退=stop,目標=target,株数=qty,資金=budget,許容損失率=risk,換算=fx,接近幅=band)
         conn.execute("INSERT INTO plans(data) VALUES (?)",(json.dumps(record,ensure_ascii=False),))
         st.success("計画を追記しました。")
     records=[json.loads(x[0]) for x in conn.execute("SELECT data FROM plans ORDER BY id DESC")]
@@ -395,9 +461,9 @@ report_lines = [
     f"終値：{r.Close:.2f}{currency}｜安値：{r.Low:.2f}｜前日高値：{d.High.iloc[-2]:.2f}",
     f"20日線：{display_number(r.MA20)}｜50日線：{display_number(r.MA50)}｜200日線：{display_number(r.MA200)}",
     f"前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}｜出来高比：{display_number(r['出来高比'])}倍｜CMF20：{display_number(r.CMF)}",
-    f"手法：{method}｜判定：{reason}｜自分の判断：{choice}",
+    f"自動判定：{choice}｜手法：{method}｜理由：{reason}",
     f"想定買値：{entry:g}｜撤退候補：{stop:g}｜目標：{display_number(target)}（{currency}）",
-    f"見送り理由・メモ：{note or '未記入'}",
+    f"メモ：{note or '未記入'}",
 ]
 if rs_summary:
     report_lines.append(rs_summary)
@@ -454,10 +520,10 @@ document.getElementById("copy").onclick = async () => {
 </script>
 ''', height=250, scrolling=True)
 
-with st.expander("閲覧した日の自動記録（監視・条件外を含む）"):
+with st.expander("閲覧した日の手法別シグナル（値動きの記録）"):
     st.dataframe(history,hide_index=True)
 if records:
-    log=pd.DataFrame(records)
+    log=pd.DataFrame([{"判断元": "手動", **record} for record in records])
     log=log[(log["基準日"]<=str(day)) & (~log["架空データ"].astype(bool))]
     st.write("保存した計画（新しい順）")
     st.dataframe(log,hide_index=True)
@@ -467,4 +533,4 @@ with st.expander("判定ルールと過去日の見方"):
 押し目は安値が上向き20日線または上昇トレンドラインの設定幅以内に入り、その線以上で引けた日。さらに前日の高値を終値で超えると反発確認。谷は左右3本で確認した直近2点を使います。
 カップ候補は過去の高値から8〜45％下げ、右側高値が左側の±6％に戻り、上半分に5〜15日の取っ手がある形状の近似です。圧縮は前日のボリンジャーバンド幅がその前の最大120日で下位20％。上抜けは取っ手上限と左側高値を終値で超える判定です。
 RSは市場ETFとの価格比、CMF20は終値位置と出来高の補助指標。大口の身元は分かりません。
-過去を振り返るには分析日を選び、判断と理由を保存してから翌日を表示します。判定には表示日までの足を使用。日付や銘柄を変えると選んだ分析日に戻ります。記録はアプリと同じフォルダに保存します。""")
+過去を振り返るには分析日を選び、必要に応じて自動判定と理由を保存してから翌日を表示します。判定には表示日までの足を使用。日付や銘柄を変えると選んだ分析日に戻ります。記録はアプリと同じフォルダに保存します。""")
