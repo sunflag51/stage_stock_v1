@@ -444,6 +444,10 @@ watch, weekly_reason, week_end, weekly_details = weekly_watch(
     d, min(max(day, anchor), cutoff), base_weeks, max_width, min_volume, currency
 )
 overview = st.container()
+with overview.expander("週足（しゅうあし）と日足（ひあし）の読み方"):
+    st.write("ローソク足1本が表す期間は、週足なら1週間、日足なら1営業日です。押し目とは、上昇の途中で株価が一時的に下がる場面です。")
+    st.write("たとえば、金曜の終値が3週続けて100円 → 104円 → 108円なら、週ごとの終値は上昇しています。その最後の週に、日ごとの終値が110円 → 106円 → 108円と動けば、日足では途中の下げと戻りが見えます。")
+    st.caption("週足の押し目は、週ごとの値動きで見える一時的な下げのことです。このアプリでは、週足で上昇期の条件を確認し、押し目の価格と反発は日足で調べます。")
 if len(d) < 50:
     overview.warning(f"購入判定　判定保留｜ステージ判定（週足）：{weekly_reason}")
     st.info(f"{symbol} の {day} までの日足は {len(d)} 本です。取得できた日足を下に表示します。日足の押し目・カップの分析は50本から利用できます。")
@@ -458,9 +462,8 @@ zone_lines = [
     f"{z['position']}。{z['status']}。" for z in zones
 ]
 stage_text = f"週足：{watch}"
-st.write(f"**{stage_text}**　｜　押し目：{pull}　｜　カップ：{handle}")
 st.caption(f"20日線接近：{'あり' if mhit else 'なし'}　／　谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}　／　前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}")
-st.write(f"**押し目までの距離**　{day} の終値 {r.Close:,.2f}{currency} ／ 安値 {r.Low:,.2f}{currency}")
+st.write(f"**日足の押し目までの距離**　{day} の終値 {r.Close:,.2f}{currency} ／ 安値 {r.Low:,.2f}{currency}")
 for detail in zone_lines or [no_zone]:
     st.write(detail)
 if zones:
@@ -664,16 +667,29 @@ if watch != "監視対象":
 
 with overview:
     st.subheader(f"本日の総合判定　{choice}")
-    st.write(f"**① ステージ判定（週足で監視するか）　{watch}**（{week_end} 終了週）")
-    st.caption("週ごとの株価と出来高から、第2ステージ（上昇期）の条件を満たし、日々の値動きを見ていく銘柄かを判定します。")
-    st.write(weekly_reason)
-    for detail in weekly_details:
-        st.caption(detail)
-    st.write(f"**② 今日の日足　{'反発・上抜けを確認' if pull == '反発確認' or handle == '上抜け確認' else '待ち'}**　押し目：{pull} ／ カップ：{handle}")
+    st.write(f"**① 週足のステージ判定｜上昇期として見守る銘柄か　{watch}**")
+    if watch == "監視対象":
+        st.write("週単位の上昇条件を満たしています。次は②で、日々の値動きを見ます。")
+    elif watch == "監視対象外":
+        st.write("週単位の上昇条件がそろうのを待ちます。日足で反発しても、この段階では購入候補に入りません。")
+    else:
+        st.write("週単位の上昇条件を確認するためのデータが足りません。")
+    with st.expander(f"週足の判定理由と数値（{week_end} 終了週）"):
+        st.write(weekly_reason)
+        for detail in weekly_details:
+            st.caption(detail)
+    st.write(f"**② 日足の押し目｜{day} の安値と終値で確認**")
     if pull == "接近待ち":
+        st.write("押し目の条件を待っています。")
         st.write(zone_lines[0] if zone_lines else no_zone)
     elif pull == "接近・反発待ち":
+        st.write("押し目の価格帯には届きました。次に見るのは反発です。")
         st.write(plans["押し目"][1])
+    elif pull == "反発確認":
+        st.write(f"押し目の価格帯に届き、終値 {r.Close:,.2f}{currency} が前日の高値 {d.High.iloc[-2]:,.2f}{currency} を超えました。")
+    else:
+        st.write(pull)
+    st.caption(f"もう一つの日足の手法（カップ上抜け）は「{handle}」です。")
     st.write(f"**③ 購入条件　{'成立' if choice == '購入条件成立' else '保留' if choice == '判定保留' else '未成立'}**")
     if watch == "監視対象":
         st.write(f"**{method}**　{daily_reason}")
