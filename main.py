@@ -226,12 +226,17 @@ def compare_prices(stock, market_close, sessions, previous_us_close=False):
     else:
         paired = pd.concat([stock, market_close], axis=1, join="inner")
         paired["market_day"] = paired.index
-    pairs = paired.dropna().tail(sessions).copy()
+    history = paired.dropna()
+    pairs = history.tail(sessions).copy()
     if len(pairs) < 2:
         return pairs
     for col in ("stock", "market"):
         pairs[col+"_index"] = 100 * pairs[col] / pairs[col].iloc[0]
-    pairs["rs"] = 100 * pairs["stock_index"] / pairs["market_index"]
+    ratio = history["stock"] / history["market"]
+    rs = ratio / ratio.loc[pairs.index[0]] * 100
+    # Include earlier sessions so the first visible date can have a full average.
+    pairs["rs"] = rs.reindex(pairs.index)
+    pairs["rs_ma20"] = rs.rolling(20, min_periods=20).mean().reindex(pairs.index)
     return pairs
 
 
@@ -247,7 +252,7 @@ svg{display:block;width:100%;height:300px;touch-action:pan-y}svg text{font:11px 
 .blue{color:#155ba1}.orange{color:#a4450b}.violet{color:#704095}
 #read{font-variant-numeric:tabular-nums;min-height:65px}
 </style><section><p><b class="blue">__STOCK__（青）</b> ／ <b class="orange">__MARKET__（橙・破線）</b></p>
-<svg role="img" tabindex="0" aria-label="上段は初日100の価格推移、下段はRS。タップまたは左右キーで日付を選択"></svg>
+<svg role="img" tabindex="0" aria-label="上段は初日100の価格推移、下段はRSとその20日移動平均。タップまたは左右キーで日付を選択"></svg>
 <div id="read" aria-live="polite"><b id="day"></b><p id="perf"></p><p id="close"></p></div></section>
 <script>
 const rows=__ROWS__, svg=document.querySelector('svg'), ns='http://www.w3.org/2000/svg';
@@ -262,7 +267,7 @@ function draw(){
  const right=width-54, left=4, x=i=>left+(right-left)*i/(rows.length-1);
  svg.replaceChildren();svg.setAttribute('viewBox','0 0 '+width+' 300');
  function panel(keys,colors,top,bottom){
-  const vals=rows.flatMap(row=>keys.map(k=>row[k]));
+  const vals=rows.flatMap(row=>keys.map(k=>row[k])).filter(Number.isFinite);
   const lo=Math.min(100,...vals), hi=Math.max(100,...vals), pad=Math.max(.25,(hi-lo)*.12);
   const y=v=>bottom-(v-lo+pad)*(bottom-top)/(hi-lo+2*pad);
   for(const tick of [hi+pad,100,lo-pad]){
@@ -270,21 +275,41 @@ function draw(){
    add('text',{x:right+4,y:y(tick)+4},tick.toFixed(1));
   }
   keys.forEach((key,i)=>{
-   add('polyline',{points:rows.map((r,j)=>x(j)+','+y(r[key])).join(' '),fill:'none',stroke:colors[i],'stroke-width':2,'stroke-dasharray':i?'5 3':''});
-   add('circle',{cx:x(selected),cy:y(rows[selected][key]),r:3,fill:colors[i]});
+   const points=rows.flatMap((r,j)=>Number.isFinite(r[key])?[x(j)+','+y(r[key])]:[]);
+   if(points.length===1){
+    const [cx,cy]=points[0].split(',');
+    add('circle',{cx,cy,r:3,fill:colors[i]});
+   }else if(points.length>1){
+    add('polyline',{points:points.join(' '),fill:'none',stroke:colors[i],'stroke-width':2,'stroke-dasharray':i?'5 3':''});
+   }
+   if(Number.isFinite(rows[selected][key]))
+    add('circle',{cx:x(selected),cy:y(rows[selected][key]),r:3,fill:colors[i]});
   });
  }
  add('text',{x:4,y:13},'終値の推移（初日＝100）');
  panel(['stock_index','market_index'],['#155ba1','#a4450b'],26,143);
- add('text',{x:4,y:169},'RSライン（紫）');
- panel(['rs'],['#704095'],184,264);
+ add('text',{x:4,y:169},'RS（紫・実線） ／ RSの20日平均（緑・破線）');
+ panel(['rs','rs_ma20'],['#704095','#007565'],184,264);
  add('line',{x1:x(selected),x2:x(selected),y1:22,y2:267,stroke:'#68717d','stroke-dasharray':'2 4'});
  add('text',{x:left,y:287},rows[0].date);add('text',{x:right,y:287,'text-anchor':'end'},rows.at(-1).date);
  const r=rows[selected], pct=v=>(v>=100?'+':'')+(v-100).toFixed(2)+'%';
- document.querySelector('#day').textContent=r.date+'　RS '+r.rs.toFixed(2);
+ let average='20日平均：比較データが20日分そろうと表示';
+ if(Number.isFinite(r.rs_ma20)){
+  const gap=100*(r.rs/r.rs_ma20-1);
+  const distance=Math.abs(gap)<0.01?'0.01%未満':Math.abs(gap).toFixed(2)+'%';
+  const position=Math.abs(gap)<1e-9?'平均と同じ':('平均より '+distance+' '+(gap>0?'上':'下'));
+  average='20日平均 '+r.rs_ma20.toFixed(2)+'（'+position+'）';
+ }
+ document.querySelector('#day').textContent=r.date+'　RS '+r.rs.toFixed(2)+'　'+average;
  document.querySelector('#perf').textContent='初日から　'+stock+' '+pct(r.stock_index)+' ／ '+market+' '+pct(r.market_index);
  document.querySelector('#close').textContent='調整後終値　'+stock+' '+r.stock.toFixed(2)+'__SU__ ／ '+market+' '+r.market.toFixed(2)+'__MU__'+(r.date!==r.market_day?'（'+r.market_day+'）':'');
- svg.onclick=e=>{selected=Math.max(0,Math.min(rows.length-1,Math.round((e.clientX-svg.getBoundingClientRect().left-left)/(right-left)*(rows.length-1))));draw()};
+ function selectDate(e){
+  const i=Math.round((e.clientX-svg.getBoundingClientRect().left-left)/(right-left)*(rows.length-1));
+  const next=Math.max(0,Math.min(rows.length-1,i));
+  if(selected!==next){selected=next;draw()}
+ }
+ svg.onclick=selectDate;
+ svg.onpointermove=e=>{if(e.pointerType==='mouse')selectDate(e)};
 }
 svg.onkeydown=e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();selected=Math.max(0,Math.min(rows.length-1,selected+(e.key==='ArrowRight'?1:-1)));draw()}};
 new ResizeObserver(draw).observe(svg);draw();
@@ -311,7 +336,7 @@ except Exception as exc:
 if len(pairs)>=2:
     render_comparison(pairs,symbol,benchmark,us)
     rs_summary = f"{benchmark}比RS {pairs.rs.iloc[-1]:.2f}（{pairs.index[0].date()}＝100、比較最終日 {pairs.index[-1].date()}、{len(pairs)}本）"
-    st.caption(f"{rs_summary}。線をタップすると、その日の値を上下のグラフで確認できます。RSが100より上なら、表示初日からの騰落率が市場を上回っています。")
+    st.caption(f"{rs_summary}。RSが100より上なら、表示初日からの騰落率が市場を上回っています。紫の実線が緑の破線より上なら、その日のRSは直近20営業日の平均を上回っています。グラフにカーソルを合わせるかタップすると、その日の平均との差を確認できます。")
 else:
     st.caption("比較できる終値が2日分そろうと、価格比較とRSを表示します。")
 volume_ratio = f"{r['出来高比']:.2f}倍" if pd.notna(r['出来高比']) else "未取得"
