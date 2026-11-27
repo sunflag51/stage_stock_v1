@@ -1,0 +1,7 @@
+Python 3.11または3.12をインストールしたパソコンでZIPを展開してください。
+Windowsでは「起動.bat」をダブルクリックしてください。初回はライブラリの取得に時間がかかります。
+Macの場合はターミナルで展開したフォルダに移動し、以下を順に実行します。
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m streamlit run main.py
+株価と為替の取得にはインターネット接続が必要です。
