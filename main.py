@@ -119,7 +119,7 @@ with st.sidebar.expander("判定・資金設定",expanded=True):
     risk=st.number_input("1取引の許容損失（％）",0.01,100.,0.5)
     unit=st.number_input("売買単位（株）",1,value=1 if us else 100,key="unit"+market)
     mult=st.number_input("利益目標（損失幅の倍数）",0.1,20.,3.)
-with st.sidebar.expander("週足の監視条件"):
+with st.sidebar.expander("ステージ判定（週足の監視条件）"):
     base_weeks = st.number_input("もみ合いを測る週数", 6, 26, 12)
     max_width = st.number_input("もみ合いの最大値幅（％）", 1.0, 60.0, 20.0)
     min_volume = st.number_input("上抜け週の最低出来高倍率", 1.0, 5.0, 1.5, step=0.1)
@@ -445,7 +445,7 @@ watch, weekly_reason, week_end, weekly_details = weekly_watch(
 )
 overview = st.container()
 if len(d) < 50:
-    overview.warning(f"購入判定　判定保留｜週足：{weekly_reason}")
+    overview.warning(f"購入判定　判定保留｜ステージ判定（週足）：{weekly_reason}")
     st.info(f"{symbol} の {day} までの日足は {len(d)} 本です。取得できた日足を下に表示します。日足の押し目・カップの分析は50本から利用できます。")
     show_price_chart(d, None, None, us)
     retry_price()
@@ -664,7 +664,8 @@ if watch != "監視対象":
 
 with overview:
     st.subheader(f"本日の総合判定　{choice}")
-    st.write(f"**① 週足で監視するか　{watch}**（{week_end} 終了週）")
+    st.write(f"**① ステージ判定（週足で監視するか）　{watch}**（{week_end} 終了週）")
+    st.caption("週ごとの株価と出来高から、第2ステージ（上昇期）の条件を満たし、日々の値動きを見ていく銘柄かを判定します。")
     st.write(weekly_reason)
     for detail in weekly_details:
         st.caption(detail)
