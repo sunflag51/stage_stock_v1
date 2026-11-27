@@ -1,4 +1,4 @@
-from datetime import date,timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
 import sqlite3
@@ -17,7 +17,27 @@ symbol=st.sidebar.text_input("銘柄", "NVDA" if us else "7203",key=market).stri
 symbol=unicodedata.normalize("NFKC",symbol)
 if not symbol: st.stop()
 if not us and "." not in symbol: symbol+=".T"
-anchor=st.sidebar.date_input("開始する分析日",date.today()-timedelta(days=1),max_value=date.today()-timedelta(days=1))
+def confirmed_through(now, ticker):
+    if ticker.endswith(".T"):
+        local = now.tz_convert("Asia/Tokyo")
+        close_minutes = 15 * 60 + 30
+    else:
+        local = now.tz_convert("America/New_York")
+        close_minutes = 16 * 60
+        if ticker.endswith("=X"):
+            # Use prior-day FX bars while the current currency day is in progress.
+            return local.date() - timedelta(days=1)
+        # The Friday after the fourth Thursday of November is a 13:00 close.
+        if local.month == 11 and local.weekday() == 4 and 23 <= local.day <= 29:
+            close_minutes = 13 * 60
+    return local.date() if local.hour * 60 + local.minute >= close_minutes else local.date() - timedelta(days=1)
+
+
+now = pd.Timestamp(datetime.now(timezone.utc))
+japan_today = now.tz_convert("Asia/Tokyo").date()
+anchor = st.sidebar.date_input("開始する分析日", japan_today - timedelta(days=1),
+                               max_value=japan_today, help="日本時間の今日まで選べます。株価は取引所の日付で表示します。")
+
 def clean_quotes(frame, ticker):
     prices = ["Open", "High", "Low", "Close"]
     if frame is None or frame.empty:
@@ -39,27 +59,31 @@ def clean_quotes(frame, ticker):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load(ticker, anchor):
+def load(ticker, anchor, through):
     import yfinance as yf
-    dates = dict(start=anchor-timedelta(days=820), end=min(date.today(), anchor+timedelta(days=71)),
+    dates = dict(start=anchor-timedelta(days=820), end=min(through, anchor+timedelta(days=70))+timedelta(days=1),
                  interval="1d", auto_adjust=True)
     try:
         raw = yf.download(ticker, **dates, progress=False, threads=False, timeout=12)
-        return clean_quotes(raw, ticker)
+        return clean_quotes(raw, ticker).loc[:pd.Timestamp(through)]
     except Exception:
         raw = yf.Ticker(ticker).history(**dates, timeout=12, raise_errors=True)
-        return clean_quotes(raw, ticker)
+        return clean_quotes(raw, ticker).loc[:pd.Timestamp(through)]
 
+
+cutoff = confirmed_through(now, symbol)
 
 def retry_price():
     if st.button("株価を再取得", key="quotes_retry"):
-        load.clear(symbol, anchor)
+        load.clear(symbol, anchor, cutoff)
         st.rerun()
 
 
 try:
     with st.spinner(f"{symbol} の日足を読み込んでいます…"):
-        full = load(symbol, anchor)
+        full = load(symbol, anchor, cutoff)
+        if full.empty:
+            raise ValueError("選択範囲で確定済みの日足を取得できませんでした。")
 except Exception as exc:
     st.error(f"{symbol} の株価を取得できませんでした。市場と銘柄コードを確認して、再取得してください。")
     retry_price()
@@ -76,7 +100,7 @@ key=(symbol,anchor)
 if st.session_state.get("active")!=key:
     st.session_state.active=key
     st.session_state.pos=initial
-pos=min(st.session_state.pos,len(full)-1)
+pos=max(initial, min(st.session_state.pos,len(full)-1))
 if st.button("次の1営業日を表示",disabled=pos>=len(full)-1):
     pos+=1
     st.session_state.pos=pos
@@ -84,6 +108,11 @@ d=indicators(full.iloc[:pos+1])
 r=d.iloc[-1]
 day=d.index[-1].date()
 st.subheader(f"{symbol}　{day} まで")
+st.caption(f"選択した開始日 {anchor}（取引所の日付） ／ 判定に使用した日足 {day}")
+if day < anchor:
+    st.info("選択日の日足がまだ使えないため、それ以前に取得できた最新の日足を表示しています。取引中・休場・配信待ちの場合があります。")
+    if len(d) >= 50:
+        retry_price()
 with st.sidebar.expander("判定・資金設定",expanded=True):
     band=st.number_input("線への接近幅（％）",0.1,10.,2.)
     budget=st.number_input("使える現金（円）",1,value=1000000)
@@ -412,7 +441,7 @@ new ResizeObserver(draw).observe(canvas);draw();
 """
 currency = "ドル" if us else "円"
 watch, weekly_reason, week_end, weekly_details = weekly_watch(
-    d, max(day, anchor), base_weeks, max_width, min_volume, currency
+    d, min(max(day, anchor), cutoff), base_weeks, max_width, min_volume, currency
 )
 overview = st.container()
 if len(d) < 50:
@@ -551,7 +580,7 @@ if prior_us:
     st.caption("日本株は円、SPYはドルでの値動きを比較します。東京の終値に、その時点で確定済みの米国終値を合わせます。")
 rs_summary = ""
 try:
-    bench_close = load(benchmark,anchor).Close.loc[:d.index[-1]]
+    bench_close = load(benchmark, anchor, confirmed_through(now, benchmark)).Close.loc[:d.index[-1]]
     pairs = compare_prices(d.Close,bench_close,sessions,prior_us)
 except Exception as exc:
     pairs = pd.DataFrame()
@@ -568,7 +597,7 @@ st.write(f"出来高：過去20日平均比 {volume_ratio}　｜　CMF20：{cmf_
 fx=1.
 if us:
     manual=st.sidebar.number_input("ドル円手入力（0＝自動取得）",0.,10000.,0.)
-    try: fx=manual or float(load("JPY=X",anchor).loc[:d.index[-1],"Close"].iloc[-1])
+    try: fx=manual or float(load("JPY=X", anchor, confirmed_through(now, "JPY=X")).loc[:d.index[-1],"Close"].iloc[-1])
     except Exception: fx=None
     if fx: st.caption(f"換算 1ドル＝{fx:.2f}円")
     else: st.warning("ドル円を取得できません。株数を計算するには手入力してください。")
