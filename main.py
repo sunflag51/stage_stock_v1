@@ -119,7 +119,50 @@ def find_price_boxes(data, window=15, max_width=0.08):
     return boxes
 
 
-def show_price_chart(data, support, cup, us):
+def price_gap(amount, close, unit):
+    def number(value):
+        return "0.01未満" if 0 < value < 0.01 else f"{value:,.2f}"
+
+    return f"{number(amount)}{unit}（終値比 {number(amount / close * 100)}％）"
+
+
+def pullback_zones(data, line, band, unit, ma_hit, line_hit):
+    bar = data.iloc[-1]
+    candidates = []
+    if bar.MA20 > data.MA20.iloc[-6]:
+        candidates.append(("20日線", float(bar.MA20), ma_hit))
+    if line is not None:
+        candidates.append(("谷の線", float(line.iloc[-1]), line_hit))
+    zones = []
+    for name, level, hit in candidates:
+        lower, upper = level * (1 - band/100), level * (1 + band/100)
+        distance = max(bar.Close - upper, lower - bar.Close, 0)
+        if bar.Close > upper:
+            position = f"上端まであと{price_gap(distance, bar.Close, unit)}の下落"
+        elif bar.Close < lower:
+            position = f"下端まであと{price_gap(distance, bar.Close, unit)}の上昇"
+        else:
+            position = "終値はすでに帯の中（距離 0）"
+        if hit:
+            status = "当日の安値が帯に入り、終値も線以上で接近成立"
+        else:
+            if bar.Low > upper:
+                low_status = f"安値は上端に{bar.Low-upper:,.2f}{unit}届かず"
+            elif bar.Low < lower:
+                low_status = f"安値は下端を{lower-bar.Low:,.2f}{unit}下回った"
+            elif abs(bar.Low/level-1) > band/100:
+                low_status = "安値は丸め前の判定で接近幅の外"
+            else:
+                low_status = "安値は帯の中"
+            close_status = ("終値は線以上" if bar.Close >= level else
+                            f"終値が線を下回り、線まであと{price_gap(level-bar.Close, bar.Close, unit)}の上昇")
+            status = f"{low_status}、{close_status}"
+        zones.append(dict(name=name, level=level, lower=lower, upper=upper,
+                          distance=float(distance), hit=bool(hit), position=position, status=status))
+    return sorted(zones, key=lambda z: (not z["hit"], z["distance"]))
+
+
+def show_price_chart(data, support, cup, us, zones=()):
     bars = data.tail(252).copy()
     bars["date"] = bars.index.strftime("%Y-%m-%d")
     bars["trend"] = support.reindex(bars.index) if support is not None else np.nan
@@ -139,6 +182,7 @@ def show_price_chart(data, support, cup, us):
     boxes = find_price_boxes(data)
     offset = len(data) - len(bars)
     markup = CHART_HTML.replace("__BARS__", payload).replace("__BOXES__", json.dumps(boxes))
+    markup = markup.replace("__ZONES__", json.dumps(zones, ensure_ascii=False))
     embed_html(markup.replace("__OFFSET__", str(offset)).replace("__UNIT__", "ドル" if us else "円"),
                height=720, scrolling=True)
 
@@ -157,13 +201,14 @@ canvas{display:block;width:100%;height:320px;touch-action:pan-y}
 </style>
 <main><b>日足（__UNIT__）</b><nav aria-label="表示する営業日数"></nav>
 <div id="ohlc" aria-live="polite"></div><canvas tabindex="0" aria-label="日足と出来高。タップまたは左右キーで日付を選択"></canvas>
-<div class="legend"></div><div id="boxInfo" aria-live="polite"></div><div id="values"></div>
+<div id="zoneKey"></div><div class="legend"></div><div id="boxInfo" aria-live="polite"></div><div id="values"></div>
 <details><summary>水色のボックスの見方</summary>
 直近15営業日の最高値と最安値の差が最安値の8％以内で、前半7日と後半8日の両方で高値が値幅の上側4分の1、安値が下側4分の1に届いたときに確定します。
 確定後は上下限を固定します。水色の枠は形成開始日から描き、終値で枠を抜けた日は上向き・下向きの三角で示します。</details>
 <small>陽線は赤、陰線は緑。足をタップして数値を確認。線の名前で表示を切り替えます。</small></main>
 <script>
 const bars=__BARS__;
+const zones=__ZONES__;
 const boxes=__BOXES__, offset=__OFFSET__;
 const series=[
  ['MA20','20日線','#145ca7'],['MA50','50日線','#b2560e'],['MA200','200日線','#75429e'],
@@ -200,11 +245,13 @@ function draw(){
  const first=offset+start, last=first+rows.length-1;
  const inView=showBoxes?boxes.filter(b=>b.start<=last&&(b.exit??b.end)>=first):[];
  const samples=rows.flatMap(b=>[b.Low,b.High,...Array.from(visible,k=>b[k])]).filter(Number.isFinite);
+ for(const zone of zones)samples.push(zone.lower,zone.upper);
  for(const box of inView)samples.push(box.upper,box.lower);
  const low=Math.min(...samples),high=Math.max(...samples),pad=Math.max((high-low)*.07,Math.abs(high)*.0002,.00001);
  const max=high+pad,min=low-pad;
  ctx.font='11px sans-serif';
- const edge=width-Math.max(54,ctx.measureText(fmt(max)).width+8);
+ const axis=width-Math.max(54,ctx.measureText(fmt(max)).width+8);
+ const edge=axis-zones.length*22;
  const step=(edge-4)/rows.length;
  const x=i=>4+(i+.5)*step, y=v=>8+211*(max-v)/(max-min);
  function stroke(x1,y1,x2,y2,color){
@@ -212,9 +259,19 @@ function draw(){
  }
  ctx.fillStyle='#fff';ctx.fillRect(0,0,width,height);
  for(let i=0;i<=4;i++){
-  const val=min+(max-min)*i/4;stroke(2,y(val),edge,y(val),'#e1e5eb');
-  ctx.fillStyle='#242d38';ctx.fillText(fmt(val),edge+3,y(val)+4);
+  const val=min+(max-min)*i/4;stroke(2,y(val),axis,y(val),'#e1e5eb');
+  ctx.fillStyle='#242d38';ctx.fillText(fmt(val),axis+3,y(val)+4);
  }
+ const latest=bars[bars.length-1];
+ zones.forEach((z,i)=>{
+  const zx=edge+3+i*22;
+  ctx.fillStyle='#ffe0a0';ctx.fillRect(zx,y(z.upper),16,Math.max(1,y(z.lower)-y(z.upper)));
+  stroke(zx,y(z.level),zx+16,y(z.level),'#986200');
+  stroke(zx,y(latest.Close),zx+16,y(latest.Close),'#171717');
+  ctx.fillStyle='#4b3920';ctx.fillText(z.name==='20日線'?'20':'谷',zx,234);
+ });
+ document.querySelector('#zoneKey').textContent=zones.length?
+  latest.date+' の押し目目安（右端）　金色の帯＝安値の接近範囲 ／ 茶線＝支持線 ／ 黒線＝分析日の終値':'';
  const vol=Math.max(1,...rows.map(b=>b.Volume));
  for(const box of inView){
   if(box.end<first)continue;
@@ -285,10 +342,22 @@ if len(d) < 50:
     retry_price()
     st.stop()
 stage,ready,line,mhit,lhit,p,pull,handle,squeeze=evaluate(d,band)
+currency = "ドル" if us else "円"
+zones = pullback_zones(d, line, band, currency, mhit, lhit)
+no_zone = "20日線が5営業日前より高くなるか、上向きの谷の線が成立すると、押し目の目安価格を表示します。"
+zone_lines = [
+    f"{z['name']} {z['level']:,.2f}{currency}｜接近帯 {z['lower']:,.2f}〜{z['upper']:,.2f}{currency}。"
+    f"{z['position']}。{z['status']}。" for z in zones
+]
 stage_text="第2ステージ候補" if stage else "日足不足" if not ready else "第2ステージ条件外"
 st.write(f"**{stage_text}**　｜　押し目：{pull}　｜　カップ：{handle}")
 st.caption(f"20日線接近：{'あり' if mhit else 'なし'}　／　谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}　／　前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}")
-show_price_chart(d,line,p,us)
+st.write(f"**押し目までの距離**　{day} の終値 {r.Close:,.2f}{currency} ／ 安値 {r.Low:,.2f}{currency}")
+for detail in zone_lines or [no_zone]:
+    st.write(detail)
+if zones:
+    st.caption(f"距離は当日の終値から接近帯の最も近い端まで。接近の判定には、当日の安値が支持線の±{band:g}％以内で、終値が支持線以上という2条件を使います。")
+show_price_chart(d,line,p,us,zones)
 def compare_prices(stock, market_close, sessions, previous_us_close=False):
     stock = stock.dropna().sort_index().rename("stock")
     market_close = market_close.dropna().sort_index().rename("market")
@@ -440,11 +509,13 @@ def assess_method(method, signal, entry, stop, cap, qty):
 
     if method == "押し目":
         if signal == "接近待ち":
-            return "待ち", f"上向きの20日線か谷を結ぶ線への接近条件（安値が線の±{band:g}％以内、終値が線以上）がそろっていません。"
+            return "待ち", zone_lines[0] if zone_lines else no_zone
         support = "・".join(name for name, hit in (("20日線", mhit), ("谷を結ぶ線", lhit)) if hit)
         threshold = f"{d.High.iloc[-2]:.2f}{currency}"
         if signal == "接近・反発待ち":
-            return "監視", f"{support}に接近しました。終値{close}が前日の高値{threshold}を超える反発を待ちます。"
+            gap = max(0, d.High.iloc[-2] - r.Close)
+            remaining = f"前日高値まであと{price_gap(gap, r.Close, currency)}の上昇" if gap else "前日高値と同値"
+            return "監視", f"{support}に接近済み。終値{close}は{remaining}。反発の条件は前日高値{threshold}を終値で超えることです。"
         confirmed = f"{support}に接近し、終値{close}が前日の高値{threshold}を超えました。"
     else:
         if signal == "形状待ち":
@@ -469,7 +540,6 @@ def assess_method(method, signal, entry, stop, cap, qty):
     return "購入条件成立", confirmed + " 想定買値・撤退価格・資金の条件も満たしています。"
 
 
-currency = "ドル" if us else "円"
 methods = ("押し目", "カップ上抜け")
 signals = (pull, handle)
 plans = {}
@@ -540,6 +610,7 @@ report_lines = [
 ]
 if rs_summary:
     report_lines.append(rs_summary)
+report_lines.extend(zone_lines or [no_zone])
 if line is not None:
     report_lines.append(f"谷を結んだ線の現在値：{line.iloc[-1]:.2f}")
 if p:
