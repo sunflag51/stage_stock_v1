@@ -10,22 +10,14 @@ from engine import indicators,evaluate,size
 
 st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layout="wide")
 st.title("第2ステージの売買計画")
-demo=st.sidebar.toggle("練習用サンプル（通信不要）",value=True)
 market=st.sidebar.radio("市場",["米国株","日本株"])
 us=market=="米国株"
 symbol=st.sidebar.text_input("銘柄", "NVDA" if us else "7203",key=market).strip().upper()
 if not symbol: st.stop()
 if not us and "." not in symbol: symbol+=".T"
 anchor=st.sidebar.date_input("開始する分析日",date.today()-timedelta(days=1),max_value=date.today()-timedelta(days=1))
-if demo: st.info("架空の日足による操作練習です。銘柄名・日付に対応する実際の価格や営業日とは異なります。")
 @st.cache_data(ttl=3600)
-def load(ticker,synthetic,anchor):
-    if synthetic:
-        idx=pd.bdate_range(end=anchor+timedelta(days=70),periods=590)
-        rng=np.random.default_rng(sum(map(ord,ticker)))
-        c=100*np.exp(np.cumsum(rng.normal(.001,.012,len(idx))))
-        o=c*(1+rng.uniform(-.008,.008,len(c)))
-        return pd.DataFrame(dict(Open=o,High=np.maximum(c,o)*1.008,Low=np.minimum(c,o)*.992,Close=c,Volume=rng.integers(100000,500000,len(c))),index=idx)
+def load(ticker,anchor):
     import yfinance as yf
     df=yf.download(ticker,start=anchor-timedelta(days=820),end=min(date.today(),anchor+timedelta(days=71)),auto_adjust=True,progress=False,threads=False)
     if isinstance(df.columns,pd.MultiIndex): df=df.xs(ticker,axis=1,level="Ticker")
@@ -33,12 +25,12 @@ def load(ticker,synthetic,anchor):
     df.index=pd.to_datetime(df.index).tz_localize(None)
     return df.loc[(df[["Open","High","Low","Close"]]>0).all(axis=1)]
 
-try: full=load(symbol,demo,anchor)
+try: full=load(symbol,anchor)
 except Exception as e:
     st.error(f"価格取得に失敗しました。銘柄と通信を確認してください。 {e}"); st.stop()
 initial=full.index.searchsorted(pd.Timestamp(anchor),side="right")-1
 if initial<49: st.warning("基準日以前の日足が50本必要です。"); st.stop()
-key=(symbol,demo,anchor)
+key=(symbol,anchor)
 if st.session_state.get("active")!=key:
     st.session_state.active=key
     st.session_state.pos=initial
@@ -177,7 +169,7 @@ new ResizeObserver(draw).observe(canvas);draw();
 show_price_chart(d,line,p,us)
 benchmark="SPY" if us else "1306.T"
 try:
-    b=load(benchmark,demo,anchor).Close.reindex(d.index)
+    b=load(benchmark,anchor).Close.reindex(d.index)
     rs=(d.Close/b).dropna().tail(60)
     if rs.empty or rs.index[-1]!=d.index[-1]: raise ValueError()
     st.write(f"市場との強さ（RS）｜{benchmark} 比、表示初日＝100")
@@ -186,8 +178,8 @@ except Exception: st.caption("比較対象の同日データ不足のためRSを
 st.write(f"出来高：過去20日平均の {r['出来高比']:.2f} 倍　｜　CMF20：{r.CMF:+.2f}")
 fx=1.
 if us:
-    manual=st.sidebar.number_input("ドル円手入力（0＝自動、練習時150円）",0.,10000.,0.)
-    try: fx=manual or (150. if demo else float(load("JPY=X",False,anchor).loc[:d.index[-1],"Close"].iloc[-1]))
+    manual=st.sidebar.number_input("ドル円手入力（0＝自動取得）",0.,10000.,0.)
+    try: fx=manual or float(load("JPY=X",anchor).loc[:d.index[-1],"Close"].iloc[-1])
     except Exception: fx=None
     if fx: st.caption(f"換算 1ドル＝{fx:.2f}円")
     else: st.warning("ドル円を取得できません。株数を計算するには手入力してください。")
@@ -216,10 +208,10 @@ with sqlite3.connect(db) as conn:
     conn.execute("CREATE TABLE IF NOT EXISTS observations(symbol TEXT, day TEXT, demo INTEGER, method TEXT, result TEXT, PRIMARY KEY(symbol,day,demo,method,result))")
     for observed_method,observed_signal in [("押し目",pull),("カップ上抜け",handle)]:
         status=stage_text+"／"+observed_signal
-        conn.execute("INSERT OR IGNORE INTO observations VALUES (?,?,?,?,?)",(symbol,str(day),int(demo),observed_method,status))
-    history=pd.read_sql_query("SELECT day AS 日付, method AS 手法, result AS 判定 FROM observations WHERE symbol=? AND demo=? AND day<=? ORDER BY day DESC",conn,params=(symbol,int(demo),str(day)))
+        conn.execute("INSERT OR IGNORE INTO observations VALUES (?,?,?,?,?)",(symbol,str(day),0,observed_method,status))
+    history=pd.read_sql_query("SELECT day AS 日付, method AS 手法, result AS 判定 FROM observations WHERE symbol=? AND demo=? AND day<=? ORDER BY day DESC",conn,params=(symbol,0,str(day)))
     if st.button("この日の計画を追記保存"):
-        record=dict(基準日=str(day),銘柄=symbol,市場=market,架空データ=demo,手法=method,判断=choice,理由=reason,メモ=note,段階=stage_text,押し目=pull,カップ=handle,買値=entry,上限=cap,撤退=stop,目標=target,株数=qty,資金=budget,許容損失率=risk,換算=fx,接近幅=band)
+        record=dict(基準日=str(day),銘柄=symbol,市場=market,架空データ=False,手法=method,判断=choice,理由=reason,メモ=note,段階=stage_text,押し目=pull,カップ=handle,買値=entry,上限=cap,撤退=stop,目標=target,株数=qty,資金=budget,許容損失率=risk,換算=fx,接近幅=band)
         conn.execute("INSERT INTO plans(data) VALUES (?)",(json.dumps(record,ensure_ascii=False),))
         st.success("計画を追記しました。")
     records=[json.loads(x[0]) for x in conn.execute("SELECT data FROM plans ORDER BY id DESC")]
@@ -231,7 +223,7 @@ def display_number(value):
 
 report_lines = [
     "【第2ステージ売買計画・相談】",
-    f"{symbol}（{market}）｜{day} まで｜{'架空の練習データ' if demo else '取得した市場データ'}",
+    f"{symbol}（{market}）｜{day} まで｜取得した市場データ",
     f"{stage_text}｜押し目：{pull}｜カップ：{handle}",
     f"20日線接近：{'あり' if mhit else 'なし'}｜谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}｜接近幅：{band:g}％",
     f"終値：{r.Close:.2f}{currency}｜安値：{r.Low:.2f}｜前日高値：{d.High.iloc[-2]:.2f}",
@@ -298,13 +290,13 @@ with st.expander("閲覧した日の自動記録（監視・条件外を含む�
     st.dataframe(history,hide_index=True)
 if records:
     log=pd.DataFrame(records)
-    log=log[(log["基準日"]<=str(day)) & (log["架空データ"]==demo)]
+    log=log[(log["基準日"]<=str(day)) & (~log["架空データ"].astype(bool))]
     st.write("保存した計画（新しい順）")
     st.dataframe(log,hide_index=True)
     st.download_button("計画表をCSV保存",log.to_csv(index=False).encode("utf-8-sig"),"plans.csv")
-with st.expander("判定ルールと練習の手順"):
+with st.expander("判定ルールと過去日の見方"):
     st.write("""第2ステージの近似条件は終値と50日線が200日線より上、かつ200日線が20営業日前より上。原典の30週線判定とは異なります。
 押し目は安値が上向き20日線または上昇トレンドラインの設定幅以内に入り、その線以上で引けた日。さらに前日の高値を終値で超えると反発確認。谷は左右3本で確認した直近2点を使います。
 カップ候補は過去の高値から8〜45％下げ、右側高値が左側の±6％に戻り、上半分に5〜15日の取っ手がある形状の近似です。圧縮は前日のボリンジャーバンド幅がその前の最大120日で下位20％。上抜けは取っ手上限と左側高値を終値で超える判定です。
 RSは市場ETFとの価格比、CMF20は終値位置と出来高の補助指標。大口の身元は分かりません。
-練習は過去日を選び、判断と理由を保存してから翌日を表示します。判定には表示日までの足を使用。日付や銘柄を変えると練習の開始位置に戻ります。記録はアプリと同じフォルダに保存します。""")
+過去を振り返るには分析日を選び、判断と理由を保存してから翌日を表示します。判定には表示日までの足を使用。日付や銘柄を変えると選んだ分析日に戻ります。記録はアプリと同じフォルダに保存します。""")
