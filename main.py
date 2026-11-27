@@ -4,8 +4,7 @@ import json
 import sqlite3
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+from streamlit.components.v1 import html as embed_html
 import streamlit as st
 from engine import indicators,evaluate,size
 
@@ -61,19 +60,121 @@ stage,ready,line,mhit,lhit,p,pull,handle,squeeze=evaluate(d,band)
 stage_text="第2ステージ候補" if stage else "日足不足" if not ready else "第2ステージ条件外"
 st.write(f"**{stage_text}**　｜　押し目：{pull}　｜　カップ：{handle}")
 st.caption(f"20日線接近：{'あり' if mhit else 'なし'}　／　谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}　／　前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}")
-view=d.tail(140)
-fig=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.77,.23],vertical_spacing=.04)
-fig.add_trace(go.Candlestick(x=view.index,open=view.Open,high=view.High,low=view.Low,close=view.Close,increasing_line_color="red",decreasing_line_color="green",name="日足"),1,1)
-for n in (20,50,200): fig.add_scatter(x=view.index,y=view[f"MA{n}"],name=f"{n}日線",row=1,col=1)
-if line is not None: fig.add_scatter(x=line.index,y=line,name="確定した谷の線",row=1,col=1)
-if p:
-    dates=[p[k] for k in ("left","bottom","right")]
-    fig.add_scatter(x=dates,y=[d.High[dates[0]],d.Low[dates[1]],d.High[dates[2]]],mode="markers",name="カップ左右・底",row=1,col=1)
-    for name,k in [("取っ手上限","upper"),("取っ手下限","lower")]:
-        fig.add_scatter(x=[p["start"],d.index[-1]],y=[p[k]]*2,name=name,row=1,col=1)
-fig.add_bar(x=view.index,y=view.Volume,name="出来高",row=2,col=1)
-fig.update_layout(template="plotly_white",font_color="black",height=580,xaxis_rangeslider_visible=False,legend_orientation="h")
-st.plotly_chart(fig,use_container_width=True)
+def show_price_chart(data, support, cup, us):
+    bars = data.tail(252).copy()
+    bars["date"] = bars.index.strftime("%Y-%m-%d")
+    bars["trend"] = support.reindex(bars.index) if support is not None else np.nan
+    bars["cupPoint"] = np.nan
+    for field in ("upper", "lower"):
+        bars[field] = np.nan
+    if cup:
+        for field in ("upper", "lower"):
+            bars.loc[cup["start"]:, field] = cup[field]
+        for point, field in (("left", "High"), ("bottom", "Low"), ("right", "High")):
+            when = cup[point]
+            if when in bars.index:
+                bars.loc[when, "cupPoint"] = bars.loc[when, field]
+    columns = ["date","Open","High","Low","Close","Volume","MA20","MA50","MA200",
+               "trend","cupPoint","upper","lower"]
+    payload = bars[columns].to_json(orient="records")
+    embed_html(CHART_HTML.replace("__BARS__", payload).replace("__UNIT__", "ドル" if us else "円"),
+               height=650, scrolling=True)
+
+
+CHART_HTML = """
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;background:white;color:#16191f;font:14px -apple-system,BlinkMacSystemFont,sans-serif}
+main{border:1px solid #dce1e8;border-radius:10px;padding:9px;max-width:100%}
+nav,.legend{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}
+button{font:inherit;background:white;color:#18202c;border:1px solid #cdd4de;border-radius:5px;min-height:34px;padding:4px 8px}
+nav button[aria-pressed=true]{background:#22334e;color:white}
+.legend button[aria-pressed=false]{opacity:.5;text-decoration:line-through}
+canvas{display:block;width:100%;height:320px;touch-action:pan-y}
+#ohlc,#values{line-height:1.6;font-variant-numeric:tabular-nums}small{color:#495568}
+</style>
+<main><b>日足（__UNIT__）</b><nav aria-label="表示する営業日数"></nav>
+<div id="ohlc" aria-live="polite"></div><canvas tabindex="0" aria-label="日足と出来高。タップまたは左右キーで日付を選択"></canvas>
+<div class="legend"></div><div id="values"></div>
+<small>陽線は赤、陰線は緑。足をタップして数値を確認。線の名前で表示を切り替えます。</small></main>
+<script>
+const bars=__BARS__;
+const series=[
+ ['MA20','20日線','#145ca7'],['MA50','50日線','#b2560e'],['MA200','200日線','#75429e'],
+ ['trend','谷の線','#007872'],['upper','取っ手上限','#75522a'],['lower','取っ手下限','#90616e']
+].filter(([key])=>bars.some(b=>b[key]!==null));
+const visible=new Set(series.map(s=>s[0]));
+const canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d');
+let count=60, picked=bars.length-1;
+const fmt=v=>v.toLocaleString('ja-JP',{minimumFractionDigits:2,maximumFractionDigits:2});
+function button(parent,label,action){
+ const el=document.createElement('button');el.textContent=label;el.onclick=action;parent.append(el);return el;
+}
+const ranges=new Map();
+for(const n of [20,60,120,252]){
+ ranges.set(n,button(document.querySelector('nav'),n+'日',()=>{count=n;picked=bars.length-1;draw()}));
+}
+const lines=new Map();
+for(const [key,label,color] of series){
+ const el=button(document.querySelector('.legend'),label,()=>{
+  if(visible.has(key))visible.delete(key);else visible.add(key);draw();
+ });
+ el.style.borderBottom='3px solid '+color;lines.set(key,el);
+}
+function draw(){
+ const width=canvas.clientWidth,height=320,scale=window.devicePixelRatio||1;
+ if(width<80)return;
+ canvas.width=Math.round(width*scale);canvas.height=Math.round(height*scale);ctx.scale(scale,scale);
+ const start=Math.max(0,bars.length-count), rows=bars.slice(start);
+ const samples=rows.flatMap(b=>[b.Low,b.High,...Array.from(visible,k=>b[k])]).filter(Number.isFinite);
+ const low=Math.min(...samples),high=Math.max(...samples),pad=Math.max((high-low)*.07,Math.abs(high)*.0002,.00001);
+ const max=high+pad,min=low-pad;
+ ctx.font='11px sans-serif';
+ const edge=width-Math.max(54,ctx.measureText(fmt(max)).width+8);
+ const step=(edge-4)/rows.length;
+ const x=i=>4+(i+.5)*step, y=v=>8+211*(max-v)/(max-min);
+ function stroke(x1,y1,x2,y2,color){
+  ctx.strokeStyle=color;ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();
+ }
+ ctx.fillStyle='#fff';ctx.fillRect(0,0,width,height);
+ for(let i=0;i<=4;i++){
+  const val=min+(max-min)*i/4;stroke(2,y(val),edge,y(val),'#e1e5eb');
+  ctx.fillStyle='#242d38';ctx.fillText(fmt(val),edge+3,y(val)+4);
+ }
+ const vol=Math.max(1,...rows.map(b=>b.Volume));
+ rows.forEach((b,i)=>{
+  const color=b.Close>=b.Open?'#c62e37':'#087e55';
+  stroke(x(i),y(b.High),x(i),y(b.Low),color);
+  const w=Math.max(1,step*.67);ctx.fillStyle=color;
+  ctx.fillRect(x(i)-w/2,Math.min(y(b.Open),y(b.Close)),w,Math.max(1,Math.abs(y(b.Open)-y(b.Close))));
+  ctx.globalAlpha=.58;const h=43*b.Volume/vol;ctx.fillRect(x(i)-w/2,290-h,w,h);ctx.globalAlpha=1;
+  if(b.cupPoint!==null){ctx.beginPath();ctx.arc(x(i),y(b.cupPoint),3.4,0,Math.PI*2);ctx.fillStyle='#452761';ctx.fill();}
+ });
+ for(const [key,,color] of series){
+  if(!visible.has(key))continue;
+  ctx.lineWidth=1.8;ctx.setLineDash(key==='trend'||key==='upper'||key==='lower'?[5,3]:[]);
+  for(let i=1;i<rows.length;i++)if(rows[i-1][key]!==null&&rows[i][key]!==null)
+   stroke(x(i-1),y(rows[i-1][key]),x(i),y(rows[i][key]),color);
+ }
+ ctx.setLineDash([]);ctx.lineWidth=1;ctx.fillStyle='#374151';ctx.fillText('出来高',4,240);
+ for(const i of [0,Math.floor(rows.length/2),rows.length-1]){
+  const label=rows[i].date.slice(5);ctx.fillText(label,Math.min(edge-31,Math.max(2,x(i)-15)),308);
+ }
+ const b=bars[picked],pos=x(picked-start);
+ ctx.setLineDash([3,3]);stroke(pos,5,pos,292,'#505866');stroke(2,y(b.Close),edge,y(b.Close),'#68717d');ctx.setLineDash([]);
+ document.querySelector('#ohlc').textContent=b.date+'　終値 '+fmt(b.Close)+' __UNIT__';
+ document.querySelector('#values').textContent='始 '+fmt(b.Open)+'　高 '+fmt(b.High)+'　安 '+fmt(b.Low)+'　出来高 '+b.Volume.toLocaleString('ja-JP')+'株';
+ for(const [n,el] of ranges)el.setAttribute('aria-pressed',n===count);
+ for(const [key,el] of lines)el.setAttribute('aria-pressed',visible.has(key));
+ canvas.onclick=e=>{const i=Math.floor((e.clientX-canvas.getBoundingClientRect().left-4)/step);
+  picked=start+Math.max(0,Math.min(rows.length-1,i));draw();};
+ canvas.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();
+  picked=Math.max(start,Math.min(bars.length-1,picked+(e.key==='ArrowLeft'?-1:1)));draw();};
+}
+new ResizeObserver(draw).observe(canvas);draw();
+</script>
+"""
+show_price_chart(d,line,p,us)
 benchmark="SPY" if us else "1306.T"
 try:
     b=load(benchmark,demo,anchor).Close.reindex(d.index)
@@ -150,7 +251,6 @@ if st.checkbox("相談文に株数・予定損失も含める", key=prefix+"shar
     report_lines.append(f"株数：{qty}｜予定損失：{display_number(loss*fx if loss is not None and fx else None)}円")
 # Use text nodes and an escaped attribute so notes remain plain text.
 from html import escape
-from streamlit.components.v1 import html as embed_html
 
 report = escape("\n".join(report_lines), quote=True)
 embed_html('''
