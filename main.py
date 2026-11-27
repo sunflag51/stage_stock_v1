@@ -12,24 +12,66 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 st.title("第2ステージの売買計画")
 market=st.sidebar.radio("市場",["米国株","日本株"])
 us=market=="米国株"
+import unicodedata
 symbol=st.sidebar.text_input("銘柄", "NVDA" if us else "7203",key=market).strip().upper()
+symbol=unicodedata.normalize("NFKC",symbol)
 if not symbol: st.stop()
 if not us and "." not in symbol: symbol+=".T"
 anchor=st.sidebar.date_input("開始する分析日",date.today()-timedelta(days=1),max_value=date.today()-timedelta(days=1))
-@st.cache_data(ttl=3600)
-def load(ticker,anchor):
-    import yfinance as yf
-    df=yf.download(ticker,start=anchor-timedelta(days=820),end=min(date.today(),anchor+timedelta(days=71)),auto_adjust=True,progress=False,threads=False)
-    if isinstance(df.columns,pd.MultiIndex): df=df.xs(ticker,axis=1,level="Ticker")
-    df=df[["Open","High","Low","Close","Volume"]].dropna().sort_index()
-    df.index=pd.to_datetime(df.index).tz_localize(None)
-    return df.loc[(df[["Open","High","Low","Close"]]>0).all(axis=1)]
+def clean_quotes(frame, ticker):
+    prices = ["Open", "High", "Low", "Close"]
+    if frame is None or frame.empty:
+        raise ValueError("配信元から日足が返りませんでした。")
+    if isinstance(frame.columns, pd.MultiIndex):
+        for level in range(frame.columns.nlevels):
+            if ticker in frame.columns.get_level_values(level):
+                frame = frame.xs(ticker, axis=1, level=level)
+                break
+    if not set(prices).issubset(frame.columns):
+        raise ValueError("取得結果に必要な価格列がありません。")
+    df = frame.reindex(columns=prices + ["Volume"]).apply(pd.to_numeric, errors="coerce")
+    df = df.replace([np.inf, -np.inf], np.nan)
+    df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+    df = df.loc[(df[prices] > 0).all(axis=1)].sort_index()
+    if df.empty:
+        raise ValueError("有効な始値・高値・安値・終値がありません。")
+    return df.loc[~df.index.duplicated(keep="last")]
 
-try: full=load(symbol,anchor)
-except Exception as e:
-    st.error(f"価格取得に失敗しました。銘柄と通信を確認してください。 {e}"); st.stop()
-initial=full.index.searchsorted(pd.Timestamp(anchor),side="right")-1
-if initial<49: st.warning("基準日以前の日足が50本必要です。"); st.stop()
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load(ticker, anchor):
+    import yfinance as yf
+    dates = dict(start=anchor-timedelta(days=820), end=min(date.today(), anchor+timedelta(days=71)),
+                 interval="1d", auto_adjust=True)
+    try:
+        raw = yf.download(ticker, **dates, progress=False, threads=False, timeout=12)
+        return clean_quotes(raw, ticker)
+    except Exception:
+        raw = yf.Ticker(ticker).history(**dates, timeout=12, raise_errors=True)
+        return clean_quotes(raw, ticker)
+
+
+def retry_price():
+    if st.button("株価を再取得", key="quotes_retry"):
+        load.clear(symbol, anchor)
+        st.rerun()
+
+
+try:
+    with st.spinner(f"{symbol} の日足を読み込んでいます…"):
+        full = load(symbol, anchor)
+except Exception as exc:
+    st.error(f"{symbol} の株価を取得できませんでした。市場と銘柄コードを確認して、再取得してください。")
+    retry_price()
+    with st.expander("取得エラーの詳細"):
+        st.text(str(exc))
+    st.stop()
+
+initial = full.index.searchsorted(pd.Timestamp(anchor), side="right") - 1
+if initial < 0:
+    st.warning(f"{symbol} は {anchor} 以前の足が0本です。取得できた最初の日は {full.index[0].date()} です。左の「開始する分析日」をこの日以降に変更してください。")
+    retry_price()
+    st.stop()
 key=(symbol,anchor)
 if st.session_state.get("active")!=key:
     st.session_state.active=key
@@ -48,10 +90,6 @@ with st.sidebar.expander("判定・資金設定",expanded=True):
     risk=st.number_input("1取引の許容損失（％）",0.01,100.,0.5)
     unit=st.number_input("売買単位（株）",1,value=1 if us else 100,key="unit"+market)
     mult=st.number_input("利益目標（損失幅の倍数）",0.1,20.,3.)
-stage,ready,line,mhit,lhit,p,pull,handle,squeeze=evaluate(d,band)
-stage_text="第2ステージ候補" if stage else "日足不足" if not ready else "第2ステージ条件外"
-st.write(f"**{stage_text}**　｜　押し目：{pull}　｜　カップ：{handle}")
-st.caption(f"20日線接近：{'あり' if mhit else 'なし'}　／　谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}　／　前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}")
 def show_price_chart(data, support, cup, us):
     bars = data.tail(252).copy()
     bars["date"] = bars.index.strftime("%Y-%m-%d")
@@ -155,7 +193,7 @@ function draw(){
  const b=bars[picked],pos=x(picked-start);
  ctx.setLineDash([3,3]);stroke(pos,5,pos,292,'#505866');stroke(2,y(b.Close),edge,y(b.Close),'#68717d');ctx.setLineDash([]);
  document.querySelector('#ohlc').textContent=b.date+'　終値 '+fmt(b.Close)+' __UNIT__';
- document.querySelector('#values').textContent='始 '+fmt(b.Open)+'　高 '+fmt(b.High)+'　安 '+fmt(b.Low)+'　出来高 '+b.Volume.toLocaleString('ja-JP')+'株';
+ document.querySelector('#values').textContent='始 '+fmt(b.Open)+'　高 '+fmt(b.High)+'　安 '+fmt(b.Low)+'　出来高 '+(b.Volume===null?'未取得':b.Volume.toLocaleString('ja-JP')+'株');
  for(const [n,el] of ranges)el.setAttribute('aria-pressed',n===count);
  for(const [key,el] of lines)el.setAttribute('aria-pressed',visible.has(key));
  canvas.onclick=e=>{const i=Math.floor((e.clientX-canvas.getBoundingClientRect().left-4)/step);
@@ -166,16 +204,119 @@ function draw(){
 new ResizeObserver(draw).observe(canvas);draw();
 </script>
 """
+if len(d) < 50:
+    st.info(f"{symbol} の {day} までの日足は {len(d)} 本です。取得できた日足を下に表示します。通常の分析画面は50本、第2ステージの判定は220本から利用できます。")
+    show_price_chart(d, None, None, us)
+    retry_price()
+    st.stop()
+stage,ready,line,mhit,lhit,p,pull,handle,squeeze=evaluate(d,band)
+stage_text="第2ステージ候補" if stage else "日足不足" if not ready else "第2ステージ条件外"
+st.write(f"**{stage_text}**　｜　押し目：{pull}　｜　カップ：{handle}")
+st.caption(f"20日線接近：{'あり' if mhit else 'なし'}　／　谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}　／　前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}")
 show_price_chart(d,line,p,us)
-benchmark="SPY" if us else "1306.T"
+def compare_prices(stock, market_close, sessions, previous_us_close=False):
+    stock = stock.dropna().sort_index().rename("stock")
+    market_close = market_close.dropna().sort_index().rename("market")
+    if previous_us_close:
+        # The US session with the same calendar date ends after Tokyo's close.
+        quotes = market_close.to_frame()
+        quotes["market_day"] = quotes.index
+        paired = pd.merge_asof(stock.to_frame(), quotes, left_index=True, right_index=True,
+                               allow_exact_matches=False, tolerance=pd.Timedelta(days=5))
+    else:
+        paired = pd.concat([stock, market_close], axis=1, join="inner")
+        paired["market_day"] = paired.index
+    pairs = paired.dropna().tail(sessions).copy()
+    if len(pairs) < 2:
+        return pairs
+    for col in ("stock", "market"):
+        pairs[col+"_index"] = 100 * pairs[col] / pairs[col].iloc[0]
+    pairs["rs"] = 100 * pairs["stock_index"] / pairs["market_index"]
+    return pairs
+
+
+def render_comparison(pairs, symbol, benchmark, us):
+    from html import escape
+    rows = pairs.assign(date=pairs.index.strftime("%Y-%m-%d"),
+                        market_day=pairs.market_day.dt.strftime("%Y-%m-%d"))
+    markup = """
+<style>
+*{box-sizing:border-box}body{margin:0;background:white;color:#17212c;font:14px -apple-system,sans-serif}
+section{border:1px solid #dce1e8;border-radius:9px;padding:8px}p{margin:4px 0;line-height:1.55}
+svg{display:block;width:100%;height:300px;touch-action:pan-y}svg text{font:11px sans-serif;fill:#434d59}
+.blue{color:#155ba1}.orange{color:#a4450b}.violet{color:#704095}
+#read{font-variant-numeric:tabular-nums;min-height:65px}
+</style><section><p><b class="blue">__STOCK__（青）</b> ／ <b class="orange">__MARKET__（橙・破線）</b></p>
+<svg role="img" tabindex="0" aria-label="上段は初日100の価格推移、下段はRS。タップまたは左右キーで日付を選択"></svg>
+<div id="read" aria-live="polite"><b id="day"></b><p id="perf"></p><p id="close"></p></div></section>
+<script>
+const rows=__ROWS__, svg=document.querySelector('svg'), ns='http://www.w3.org/2000/svg';
+const stock=document.querySelector('.blue').textContent.split('（')[0],market=document.querySelector('.orange').textContent.split('（')[0];
+let selected=rows.length-1;
+function add(tag,attrs,text){
+ const node=document.createElementNS(ns,tag);for(const [k,v] of Object.entries(attrs))node.setAttribute(k,v);
+ if(text!==undefined)node.textContent=text;svg.append(node);
+}
+function draw(){
+ const width=svg.clientWidth;if(width<100)return;
+ const right=width-54, left=4, x=i=>left+(right-left)*i/(rows.length-1);
+ svg.replaceChildren();svg.setAttribute('viewBox','0 0 '+width+' 300');
+ function panel(keys,colors,top,bottom){
+  const vals=rows.flatMap(row=>keys.map(k=>row[k]));
+  const lo=Math.min(100,...vals), hi=Math.max(100,...vals), pad=Math.max(.25,(hi-lo)*.12);
+  const y=v=>bottom-(v-lo+pad)*(bottom-top)/(hi-lo+2*pad);
+  for(const tick of [hi+pad,100,lo-pad]){
+   add('line',{x1:left,x2:right,y1:y(tick),y2:y(tick),stroke:tick===100?'#75818c':'#dfe5ea','stroke-dasharray':tick===100?'3 3':''});
+   add('text',{x:right+4,y:y(tick)+4},tick.toFixed(1));
+  }
+  keys.forEach((key,i)=>{
+   add('polyline',{points:rows.map((r,j)=>x(j)+','+y(r[key])).join(' '),fill:'none',stroke:colors[i],'stroke-width':2,'stroke-dasharray':i?'5 3':''});
+   add('circle',{cx:x(selected),cy:y(rows[selected][key]),r:3,fill:colors[i]});
+  });
+ }
+ add('text',{x:4,y:13},'終値の推移（初日＝100）');
+ panel(['stock_index','market_index'],['#155ba1','#a4450b'],26,143);
+ add('text',{x:4,y:169},'RSライン（紫）');
+ panel(['rs'],['#704095'],184,264);
+ add('line',{x1:x(selected),x2:x(selected),y1:22,y2:267,stroke:'#68717d','stroke-dasharray':'2 4'});
+ add('text',{x:left,y:287},rows[0].date);add('text',{x:right,y:287,'text-anchor':'end'},rows.at(-1).date);
+ const r=rows[selected], pct=v=>(v>=100?'+':'')+(v-100).toFixed(2)+'%';
+ document.querySelector('#day').textContent=r.date+'　RS '+r.rs.toFixed(2);
+ document.querySelector('#perf').textContent='初日から　'+stock+' '+pct(r.stock_index)+' ／ '+market+' '+pct(r.market_index);
+ document.querySelector('#close').textContent='調整後終値　'+stock+' '+r.stock.toFixed(2)+'__SU__ ／ '+market+' '+r.market.toFixed(2)+'__MU__'+(r.date!==r.market_day?'（'+r.market_day+'）':'');
+ svg.onclick=e=>{selected=Math.max(0,Math.min(rows.length-1,Math.round((e.clientX-svg.getBoundingClientRect().left-left)/(right-left)*(rows.length-1))));draw()};
+}
+svg.onkeydown=e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();selected=Math.max(0,Math.min(rows.length-1,selected+(e.key==='ArrowRight'?1:-1)));draw()}};
+new ResizeObserver(draw).observe(svg);draw();
+</script>
+"""
+    embed_html(markup.replace("__ROWS__",rows.to_json(orient="records"))
+               .replace("__SU__","ドル" if us else "円").replace("__MU__","ドル" if benchmark=="SPY" else "円")
+               .replace("__MARKET__",escape(benchmark)).replace("__STOCK__",escape(symbol)),height=470,scrolling=True)
+
+
+st.subheader("市場と比べた値動き")
+benchmark = "SPY" if us else st.selectbox("比較する市場ETF", ["1306.T","SPY"])
+sessions = st.radio("比較期間（営業日）", [20,60,120,252],index=1,horizontal=True,key="rs_sessions")
+prior_us = not us and benchmark=="SPY"
+if prior_us:
+    st.caption("日本株は円、SPYはドルでの値動きを比較します。東京の終値に、その時点で確定済みの米国終値を合わせます。")
+rs_summary = ""
 try:
-    b=load(benchmark,anchor).Close.reindex(d.index)
-    rs=(d.Close/b).dropna().tail(60)
-    if rs.empty or rs.index[-1]!=d.index[-1]: raise ValueError()
-    st.write(f"市場との強さ（RS）｜{benchmark} 比、表示初日＝100")
-    st.line_chart(100*rs/rs.iloc[0])
-except Exception: st.caption("比較対象の同日データ不足のためRSを表示できません。")
-st.write(f"出来高：過去20日平均の {r['出来高比']:.2f} 倍　｜　CMF20：{r.CMF:+.2f}")
+    bench_close = load(benchmark,anchor).Close.loc[:d.index[-1]]
+    pairs = compare_prices(d.Close,bench_close,sessions,prior_us)
+except Exception as exc:
+    pairs = pd.DataFrame()
+    st.caption(f"{benchmark} の比較データを取得できませんでした。{exc}")
+if len(pairs)>=2:
+    render_comparison(pairs,symbol,benchmark,us)
+    rs_summary = f"{benchmark}比RS {pairs.rs.iloc[-1]:.2f}（{pairs.index[0].date()}＝100、比較最終日 {pairs.index[-1].date()}、{len(pairs)}本）"
+    st.caption(f"{rs_summary}。線をタップすると、その日の値を上下のグラフで確認できます。RSが100より上なら、表示初日からの騰落率が市場を上回っています。")
+else:
+    st.caption("比較できる終値が2日分そろうと、価格比較とRSを表示します。")
+volume_ratio = f"{r['出来高比']:.2f}倍" if pd.notna(r['出来高比']) else "未取得"
+cmf_text = f"{r.CMF:+.2f}" if pd.notna(r.CMF) else "未取得"
+st.write(f"出来高：過去20日平均比 {volume_ratio}　｜　CMF20：{cmf_text}")
 fx=1.
 if us:
     manual=st.sidebar.number_input("ドル円手入力（0＝自動取得）",0.,10000.,0.)
@@ -233,6 +374,8 @@ report_lines = [
     f"想定買値：{entry:g}｜撤退候補：{stop:g}｜目標：{display_number(target)}（{currency}）",
     f"見送り理由・メモ：{note or '未記入'}",
 ]
+if rs_summary:
+    report_lines.append(rs_summary)
 if line is not None:
     report_lines.append(f"谷を結んだ線の現在値：{line.iloc[-1]:.2f}")
 if p:
