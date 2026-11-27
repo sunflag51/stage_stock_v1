@@ -90,6 +90,82 @@ with st.sidebar.expander("判定・資金設定",expanded=True):
     risk=st.number_input("1取引の許容損失（％）",0.01,100.,0.5)
     unit=st.number_input("売買単位（株）",1,value=1 if us else 100,key="unit"+market)
     mult=st.number_input("利益目標（損失幅の倍数）",0.1,20.,3.)
+with st.sidebar.expander("週足の監視条件"):
+    base_weeks = st.number_input("もみ合いを測る週数", 6, 26, 12)
+    max_width = st.number_input("もみ合いの最大値幅（％）", 1.0, 60.0, 20.0)
+    min_volume = st.number_input("上抜け週の最低出来高倍率", 1.0, 5.0, 1.5, step=0.1)
+
+def weekly_watch(daily, as_of, base_weeks, max_width, min_volume, currency):
+    """Replay completed weeks so a qualified breakout survives later normal-volume weeks."""
+    grouped = daily.resample("W-FRI")
+    weeks = grouped.agg({"High": "max", "Low": "min", "Close": "last"})
+    valid_volume = daily.Volume.where(daily.Volume > 0).resample("W-FRI")
+    weeks["Volume"] = valid_volume.sum(min_count=1).where(valid_volume.count() == grouped.size())
+    weeks = weeks.loc[:pd.Timestamp(as_of)].copy()
+    # The first downloaded week may start in the middle of a trading week.
+    if daily.index[0].weekday() != 0 and not weeks.empty:
+        weeks = weeks.iloc[1:]
+    weeks["ma"] = weeks.Close.rolling(30).mean()
+    weeks["prev_ma"] = weeks.ma.shift()
+    weeks["upper"] = weeks.High.shift().rolling(base_weeks).max()
+    weeks["lower"] = weeks.Low.shift().rolling(base_weeks).min()
+    recent = base_weeks - base_weeks // 2
+    first = weeks.shift(recent + 1)
+    second = weeks.shift(1)
+    span = weeks.upper - weeks.lower
+    weeks["sideways"] = (
+        (span > 0)
+        & (first.High.rolling(base_weeks - recent).max() >= weeks.upper - span / 4)
+        & (second.High.rolling(recent).max() >= weeks.upper - span / 4)
+        & (first.Low.rolling(base_weeks - recent).min() <= weeks.lower + span / 4)
+        & (second.Low.rolling(recent).min() <= weeks.lower + span / 4)
+    )
+    weeks["avg_volume"] = weeks.Volume.shift().rolling(10).mean()
+    active = None
+    state, reason = "判定保留", "30週線の向きの比較には、連続した確定週足が31本必要です。"
+    details = []
+    for w in weeks.itertuples():
+        if any(pd.isna(v) for v in (w.Close, w.ma, w.prev_ma, w.upper, w.lower)):
+            active = None
+            state, reason = "判定保留", "30週線の向きと、もみ合い範囲を計算できる確定週足が不足しています。"
+            details = []
+            continue
+        details = [f"週終値 {w.Close:,.2f}{currency} ／ 30週線 {w.ma:,.2f}{currency}（前週 {w.prev_ma:,.2f}）"]
+        if active and (w.Close <= w.ma or w.Close < active["upper"] or w.ma < w.prev_ma):
+            active = None
+        if active is None:
+            width = 100 * (w.upper / w.lower - 1)
+            ratio = w.Volume / w.avg_volume if w.avg_volume > 0 else np.nan
+            vol_text = f"{ratio:.2f}倍" if pd.notna(ratio) else "不足"
+            details += [f"直前{base_weeks}週の範囲 {w.lower:,.2f}〜{w.upper:,.2f}{currency}（幅 {width:.1f}％／設定 {max_width:g}％以内）",
+                        f"週出来高は直前10週平均比 {vol_text}（設定 {min_volume:g}倍以上）"]
+            missing = []
+            if width > max_width and not np.isclose(width, max_width, rtol=1e-12):
+                missing.append("もみ合いの値幅が設定を超過")
+            if not w.sideways:
+                missing.append("期間の前半・後半で上限付近と下限付近を往復する形が未成立")
+            if w.Close <= w.upper:
+                missing.append(f"週終値で上限 {w.upper:,.2f}{currency} を超えるのを待つ")
+            if w.Close <= w.ma:
+                missing.append("週終値が30週線以下")
+            if w.ma < w.prev_ma:
+                missing.append("30週線が前週より下向き")
+            if missing:
+                state, reason = "監視対象外", "。".join(missing) + "。"
+            elif pd.isna(ratio):
+                state, reason = "判定保留", "上抜け週または比較期間の出来高が不足しています。"
+            elif ratio < min_volume:
+                state, reason = "監視対象外", f"価格は上抜けましたが、週出来高 {ratio:.2f}倍が設定の{min_volume:g}倍に届いていません。"
+            else:
+                active = dict(date=w.Index.date(), upper=w.upper, ratio=ratio)
+        if active:
+            state = "監視対象"
+            reason = (f"{active['date']} 終了週に上限 {active['upper']:,.2f}{currency}を突破"
+                      f"（週出来高 {active['ratio']:.2f}倍）。週終値は旧上限以上・30週線より上で、30週線は横ばい以上です。")
+    week_label = str(weeks.index[-1].date()) if len(weeks) else "なし"
+    return state, reason, week_label, details
+
+
 def find_price_boxes(data, window=15, max_width=0.08):
     """Fix the range at confirmation and extend it until a close outside it."""
     highs, lows, closes = (data[col].to_numpy() for col in ("High", "Low", "Close"))
@@ -334,22 +410,25 @@ function draw(){
 new ResizeObserver(draw).observe(canvas);draw();
 </script>
 """
+currency = "ドル" if us else "円"
+watch, weekly_reason, week_end, weekly_details = weekly_watch(
+    d, max(day, anchor), base_weeks, max_width, min_volume, currency
+)
 overview = st.container()
 if len(d) < 50:
-    overview.warning("自動判定　判定保留｜第2ステージの判定に必要な日足は220本です。")
-    st.info(f"{symbol} の {day} までの日足は {len(d)} 本です。取得できた日足を下に表示します。通常の分析画面は50本、第2ステージの判定は220本から利用できます。")
+    overview.warning(f"購入判定　判定保留｜週足：{weekly_reason}")
+    st.info(f"{symbol} の {day} までの日足は {len(d)} 本です。取得できた日足を下に表示します。日足の押し目・カップの分析は50本から利用できます。")
     show_price_chart(d, None, None, us)
     retry_price()
     st.stop()
-stage,ready,line,mhit,lhit,p,pull,handle,squeeze=evaluate(d,band)
-currency = "ドル" if us else "円"
+_,_,line,mhit,lhit,p,pull,handle,squeeze=evaluate(d,band)
 zones = pullback_zones(d, line, band, currency, mhit, lhit)
 no_zone = "20日線が5営業日前より高くなるか、上向きの谷の線が成立すると、押し目の目安価格を表示します。"
 zone_lines = [
     f"{z['name']} {z['level']:,.2f}{currency}｜接近帯 {z['lower']:,.2f}〜{z['upper']:,.2f}{currency}。"
     f"{z['position']}。{z['status']}。" for z in zones
 ]
-stage_text="第2ステージ候補" if stage else "日足不足" if not ready else "第2ステージ条件外"
+stage_text = f"週足：{watch}"
 st.write(f"**{stage_text}**　｜　押し目：{pull}　｜　カップ：{handle}")
 st.caption(f"20日線接近：{'あり' if mhit else 'なし'}　／　谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}　／　前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}")
 st.write(f"**押し目までの距離**　{day} の終値 {r.Close:,.2f}{currency} ／ 安値 {r.Low:,.2f}{currency}")
@@ -495,18 +574,6 @@ if us:
     else: st.warning("ドル円を取得できません。株数を計算するには手入力してください。")
 def assess_method(method, signal, entry, stop, cap, qty):
     close = f"{r.Close:.2f}{currency}"
-    if not ready:
-        return "判定保留", f"日足は{len(d)}本です。第2ステージの判定には220本必要です。"
-    if not stage:
-        failed = []
-        if r.Close <= r.MA200:
-            failed.append("終値が200日線以下")
-        if r.MA50 <= r.MA200:
-            failed.append("50日線が200日線以下")
-        if r.MA200 <= d.MA200.iloc[-21]:
-            failed.append("200日線が20営業日前以下")
-        return "見送り", "第2ステージの条件外です。" + "、".join(failed) + "。"
-
     if method == "押し目":
         if signal == "接近待ち":
             return "待ち", zone_lines[0] if zone_lines else no_zone
@@ -561,13 +628,32 @@ with st.expander("取引計画の設定（必要な場合だけ変更）"):
 priority = ["購入条件成立", "監視", "判定保留", "見送り", "待ち"]
 method = min(methods, key=lambda name: priority.index(plans[name][0]))
 choice, reason, entry, stop, cap, qty = plans[method]
+daily_reason = reason
+if watch != "監視対象":
+    choice = "判定保留" if watch == "判定保留" else "見送り"
+    reason = weekly_reason
+
 with overview:
-    st.subheader(f"自動判定　{choice}")
-    st.write(reason if not stage else f"**{method}**　{reason}")
-    with st.expander("押し目とカップ上抜けの判定内訳"):
+    st.subheader(f"本日の総合判定　{choice}")
+    st.write(f"**① 週足で監視するか　{watch}**（{week_end} 終了週）")
+    st.write(weekly_reason)
+    for detail in weekly_details:
+        st.caption(detail)
+    st.write(f"**② 今日の日足　{'反発・上抜けを確認' if pull == '反発確認' or handle == '上抜け確認' else '待ち'}**　押し目：{pull} ／ カップ：{handle}")
+    if pull == "接近待ち":
+        st.write(zone_lines[0] if zone_lines else no_zone)
+    elif pull == "接近・反発待ち":
+        st.write(plans["押し目"][1])
+    st.write(f"**③ 購入条件　{'成立' if choice == '購入条件成立' else '保留' if choice == '判定保留' else '未成立'}**")
+    if watch == "監視対象":
+        st.write(f"**{method}**　{daily_reason}")
+    else:
+        st.write("週足の監視条件が確定すると購入候補になります。日足の状態は参考表示です。")
+    with st.expander("日足の手法別判定と資金条件"):
         for name, (label, detail, *_) in plans.items():
-            st.write(f"**{name}：{label}**　{detail}")
-        st.caption("総合表示の優先順は、購入条件成立 → 監視 → 判定保留 → 見送り → 待ち。同順位の取引計画は押し目を先に表示します。")
+            local_label = "日足・資金条件クリア" if label == "購入条件成立" else label
+            st.write(f"**{name}：{local_label}**　{detail}")
+        st.caption("両方の手法が成立した場合、取引計画には押し目を表示します。")
     st.caption("分析日の終値までのデータと設定した資金条件による判定です。RSとその20日平均は、市場と比べた強さを確認する参考表示です。")
 
 st.subheader(f"自動判定に対応する取引計画（{method}）")
@@ -586,7 +672,7 @@ with sqlite3.connect(db) as conn:
         conn.execute("INSERT OR IGNORE INTO observations VALUES (?,?,?,?,?)",(symbol,str(day),0,observed_method,status))
     history=pd.read_sql_query("SELECT day AS 日付, method AS 手法, result AS 判定 FROM observations WHERE symbol=? AND demo=? AND day<=? ORDER BY day DESC",conn,params=(symbol,0,str(day)))
     if st.button("この日の計画を追記保存"):
-        record=dict(基準日=str(day),銘柄=symbol,市場=market,架空データ=False,手法=method,判断=choice,判断元="自動判定",理由=reason,メモ=note,段階=stage_text,押し目=pull,カップ=handle,買値=entry,上限=cap,撤退=stop,目標=target,株数=qty,資金=budget,許容損失率=risk,換算=fx,接近幅=band)
+        record=dict(基準日=str(day),銘柄=symbol,市場=market,架空データ=False,手法=method,判断=choice,判断元="週足＋日足",週足終了日=week_end,週足根拠=weekly_reason,週足設定=f"{base_weeks}週・幅{max_width:g}％・出来高{min_volume:g}倍",理由=reason,メモ=note,段階=stage_text,押し目=pull,カップ=handle,買値=entry,上限=cap,撤退=stop,目標=target,株数=qty,資金=budget,許容損失率=risk,換算=fx,接近幅=band)
         conn.execute("INSERT INTO plans(data) VALUES (?)",(json.dumps(record,ensure_ascii=False),))
         st.success("計画を追記しました。")
     records=[json.loads(x[0]) for x in conn.execute("SELECT data FROM plans ORDER BY id DESC")]
@@ -599,7 +685,9 @@ def display_number(value):
 report_lines = [
     "【第2ステージ売買計画・相談】",
     f"{symbol}（{market}）｜{day} まで｜取得した市場データ",
-    f"{stage_text}｜押し目：{pull}｜カップ：{handle}",
+    f"{stage_text}（{week_end} 終了週）｜{weekly_reason}",
+    *weekly_details,
+    f"日足｜押し目：{pull}｜カップ：{handle}",
     f"20日線接近：{'あり' if mhit else 'なし'}｜谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}｜接近幅：{band:g}％",
     f"終値：{r.Close:.2f}{currency}｜安値：{r.Low:.2f}｜前日高値：{d.High.iloc[-2]:.2f}",
     f"20日線：{display_number(r.MA20)}｜50日線：{display_number(r.MA50)}｜200日線：{display_number(r.MA200)}",
@@ -673,7 +761,9 @@ if records:
     st.dataframe(log,hide_index=True)
     st.download_button("計画表をCSV保存",log.to_csv(index=False).encode("utf-8-sig"),"plans.csv")
 with st.expander("判定ルールと過去日の見方"):
-    st.write("""第2ステージの近似条件は終値と50日線が200日線より上、かつ200日線が20営業日前より上。原典の30週線判定とは異なります。
+    st.write("""週足監視はワインスタインの考え方を数値化したアプリ独自の判定です。分析日時点で金曜日を迎えた週までを使います。金曜休場の週は金曜以降に週が確定したものとして扱います。取得開始週が月曜始まりでない場合は集計対象外です。
+直前の指定週数の高安の幅（最安値比）が設定以内で、前半と後半のそれぞれに高値が上側4分の1、安値が下側4分の1に届いたとき、もみ合い候補とします。週終値がその上限と30週線を上回り、30週線が前週以上、週出来高が直前10週平均の設定倍率以上なら監視開始です。週終値が旧上限を割る、30週線以下になる、または30週線が前週より下がると監視を解除します。再開には新しい上抜けが必要です。
+購入条件成立には、週足の監視が有効で、次の日足の手法のいずれかと、想定買値・撤退価格・買値上限・最低売買単位の資金条件がそろう必要があります。
 押し目は安値が上向き20日線または上昇トレンドラインの設定幅以内に入り、その線以上で引けた日。さらに前日の高値を終値で超えると反発確認。谷は左右3本で確認した直近2点を使います。
 カップ候補は過去の高値から8〜45％下げ、右側高値が左側の±6％に戻り、上半分に5〜15日の取っ手がある形状の近似です。圧縮は前日のボリンジャーバンド幅がその前の最大120日で下位20％。上抜けは取っ手上限と左側高値を終値で超える判定です。
 RSは市場ETFとの価格比、CMF20は終値位置と出来高の補助指標。大口の身元は分かりません。
