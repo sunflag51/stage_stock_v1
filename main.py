@@ -122,6 +122,78 @@ with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO plans(data) VALUES (?)",(json.dumps(record,ensure_ascii=False),))
         st.success("計画を追記しました。")
     records=[json.loads(x[0]) for x in conn.execute("SELECT data FROM plans ORDER BY id DESC")]
+st.subheader("この画面について相談")
+st.caption("コメントを書いてコピーし、ChatGPTの入力欄に貼り付けてください。")
+
+def display_number(value):
+    return "未取得" if pd.isna(value) else f"{value:,.2f}"
+
+report_lines = [
+    "【第2ステージ売買計画・相談】",
+    f"{symbol}（{market}）｜{day} まで｜{'架空の練習データ' if demo else '取得した市場データ'}",
+    f"{stage_text}｜押し目：{pull}｜カップ：{handle}",
+    f"20日線接近：{'あり' if mhit else 'なし'}｜谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}｜接近幅：{band:g}％",
+    f"終値：{r.Close:.2f}{currency}｜安値：{r.Low:.2f}｜前日高値：{d.High.iloc[-2]:.2f}",
+    f"20日線：{display_number(r.MA20)}｜50日線：{display_number(r.MA50)}｜200日線：{display_number(r.MA200)}",
+    f"前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}｜出来高比：{display_number(r['出来高比'])}倍｜CMF20：{display_number(r.CMF)}",
+    f"手法：{method}｜判定：{reason}｜自分の判断：{choice}",
+    f"想定買値：{entry:g}｜撤退候補：{stop:g}｜目標：{display_number(target)}（{currency}）",
+    f"見送り理由・メモ：{note or '未記入'}",
+]
+if line is not None:
+    report_lines.append(f"谷を結んだ線の現在値：{line.iloc[-1]:.2f}")
+if p:
+    report_lines.append(f"取っ手：{p['lower']:.2f}〜{p['upper']:.2f}｜以前の高値：{p['rim']:.2f}")
+if cap:
+    report_lines.append(f"買値上限：{cap:g}{currency}")
+if st.checkbox("相談文に株数・予定損失も含める", key=prefix+"share"):
+    report_lines.append(f"株数：{qty}｜予定損失：{display_number(loss*fx if loss is not None and fx else None)}円")
+# Use text nodes and an escaped attribute so notes remain plain text.
+from html import escape
+from streamlit.components.v1 import html as embed_html
+
+report = escape("\n".join(report_lines), quote=True)
+embed_html('''
+<style>
+*{box-sizing:border-box} body{margin:0;font:16px system-ui;color:#17212b}
+textarea{width:100%;font:inherit;padding:8px;border:1px solid #999;border-radius:6px}
+button{margin:7px 0;padding:10px 16px;background:#185b99;color:white;border:0;border-radius:6px;font:inherit}
+p{margin:3px 0;font-size:14px}
+</style>
+<label for="comment">相談コメント（任意）</label>
+<textarea id="comment" rows="2" placeholder="例：谷の線に接近しています。次にどこを見ますか？"></textarea>
+<button id="copy" type="button">相談内容をコピー</button>
+<p id="status" role="status"></p>
+<textarea id="manual" readonly hidden aria-label="相談文全文"></textarea>
+<script>
+const report = document.currentScript.getAttribute("data-report");
+</script>
+'''.replace('<script>', '<script data-report="'+report+'">', 1) + '''
+<script>
+const manual = document.getElementById("manual");
+const statusBox = document.getElementById("status");
+function legacyCopy(text) {
+    manual.hidden = false;
+    manual.value = text;
+    manual.focus();
+    manual.select();
+    manual.setSelectionRange(0, text.length);
+    try { return document.execCommand("copy"); } catch { return false; }
+}
+document.getElementById("copy").onclick = async () => {
+    const comment = document.getElementById("comment").value.trim();
+    const text = report + "\\n相談コメント：" + (comment || "画面の判定について教えてください。");
+    let copied = false;
+    try { await navigator.clipboard.writeText(text); copied = true; } catch {
+        copied = legacyCopy(text);
+    }
+    manual.hidden = copied;
+    statusBox.textContent = copied ? "コピーしました。チャットに貼り付けてください。" :
+        "下の全文を長押しし、すべてを選択してコピーしてください。";
+};
+</script>
+''', height=250, scrolling=True)
+
 with st.expander("閲覧した日の自動記録（監視・条件外を含む）"):
     st.dataframe(history,hide_index=True)
 if records:
