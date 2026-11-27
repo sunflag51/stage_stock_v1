@@ -90,6 +90,35 @@ with st.sidebar.expander("判定・資金設定",expanded=True):
     risk=st.number_input("1取引の許容損失（％）",0.01,100.,0.5)
     unit=st.number_input("売買単位（株）",1,value=1 if us else 100,key="unit"+market)
     mult=st.number_input("利益目標（損失幅の倍数）",0.1,20.,3.)
+def find_price_boxes(data, window=15, max_width=0.08):
+    """Fix the range at confirmation and extend it until a close outside it."""
+    highs, lows, closes = (data[col].to_numpy() for col in ("High", "Low", "Close"))
+    boxes = []
+    end = window - 1
+    while end < len(data):
+        start = end - window + 1
+        high_window, low_window = highs[start:end+1], lows[start:end+1]
+        upper, lower = float(high_window.max()), float(low_window.min())
+        width = upper - lower
+        mid = window // 2
+        if 0 < width <= lower * max_width:
+            # Require visits to both outer quarters in both halves of the window.
+            near_top = high_window >= upper - width / 4
+            near_bottom = low_window <= lower + width / 4
+            if all(part.any() for part in (near_top[:mid], near_top[mid:],
+                                            near_bottom[:mid], near_bottom[mid:])):
+                outside = end + 1
+                while outside < len(data) and lower <= closes[outside] <= upper:
+                    outside += 1
+                boxes.append(dict(start=start, confirmed=end, end=outside-1, upper=upper,
+                                  lower=lower, exit=outside if outside < len(data) else None))
+                # A new box can begin forming on the first close outside this range.
+                end = outside + window - 1
+                continue
+        end += 1
+    return boxes
+
+
 def show_price_chart(data, support, cup, us):
     bars = data.tail(252).copy()
     bars["date"] = bars.index.strftime("%Y-%m-%d")
@@ -107,8 +136,11 @@ def show_price_chart(data, support, cup, us):
     columns = ["date","Open","High","Low","Close","Volume","MA20","MA50","MA200",
                "trend","cupPoint","upper","lower"]
     payload = bars[columns].to_json(orient="records")
-    embed_html(CHART_HTML.replace("__BARS__", payload).replace("__UNIT__", "ドル" if us else "円"),
-               height=650, scrolling=True)
+    boxes = find_price_boxes(data)
+    offset = len(data) - len(bars)
+    markup = CHART_HTML.replace("__BARS__", payload).replace("__BOXES__", json.dumps(boxes))
+    embed_html(markup.replace("__OFFSET__", str(offset)).replace("__UNIT__", "ドル" if us else "円"),
+               height=720, scrolling=True)
 
 
 CHART_HTML = """
@@ -125,10 +157,14 @@ canvas{display:block;width:100%;height:320px;touch-action:pan-y}
 </style>
 <main><b>日足（__UNIT__）</b><nav aria-label="表示する営業日数"></nav>
 <div id="ohlc" aria-live="polite"></div><canvas tabindex="0" aria-label="日足と出来高。タップまたは左右キーで日付を選択"></canvas>
-<div class="legend"></div><div id="values"></div>
+<div class="legend"></div><div id="boxInfo" aria-live="polite"></div><div id="values"></div>
+<details><summary>水色のボックスの見方</summary>
+直近15営業日の最高値と最安値の差が最安値の8％以内で、前半7日と後半8日の両方で高値が値幅の上側4分の1、安値が下側4分の1に届いたときに確定します。
+確定後は上下限を固定します。水色の枠は形成開始日から描き、終値で枠を抜けた日は上向き・下向きの三角で示します。</details>
 <small>陽線は赤、陰線は緑。足をタップして数値を確認。線の名前で表示を切り替えます。</small></main>
 <script>
 const bars=__BARS__;
+const boxes=__BOXES__, offset=__OFFSET__;
 const series=[
  ['MA20','20日線','#145ca7'],['MA50','50日線','#b2560e'],['MA200','200日線','#75429e'],
  ['trend','谷の線','#007872'],['upper','取っ手上限','#75522a'],['lower','取っ手下限','#90616e']
@@ -145,6 +181,11 @@ for(const n of [20,60,120,252]){
  ranges.set(n,button(document.querySelector('nav'),n+'日',()=>{count=n;picked=bars.length-1;draw()}));
 }
 const lines=new Map();
+let showBoxes=true;
+const boxButton=button(document.querySelector('.legend'),'ボックス（水色）',()=>{
+ showBoxes=!showBoxes;draw();
+});
+boxButton.style.borderBottom='3px solid #287897';
 for(const [key,label,color] of series){
  const el=button(document.querySelector('.legend'),label,()=>{
   if(visible.has(key))visible.delete(key);else visible.add(key);draw();
@@ -156,7 +197,10 @@ function draw(){
  if(width<80)return;
  canvas.width=Math.round(width*scale);canvas.height=Math.round(height*scale);ctx.scale(scale,scale);
  const start=Math.max(0,bars.length-count), rows=bars.slice(start);
+ const first=offset+start, last=first+rows.length-1;
+ const inView=showBoxes?boxes.filter(b=>b.start<=last&&(b.exit??b.end)>=first):[];
  const samples=rows.flatMap(b=>[b.Low,b.High,...Array.from(visible,k=>b[k])]).filter(Number.isFinite);
+ for(const box of inView)samples.push(box.upper,box.lower);
  const low=Math.min(...samples),high=Math.max(...samples),pad=Math.max((high-low)*.07,Math.abs(high)*.0002,.00001);
  const max=high+pad,min=low-pad;
  ctx.font='11px sans-serif';
@@ -172,6 +216,14 @@ function draw(){
   ctx.fillStyle='#242d38';ctx.fillText(fmt(val),edge+3,y(val)+4);
  }
  const vol=Math.max(1,...rows.map(b=>b.Volume));
+ for(const box of inView){
+  if(box.end<first)continue;
+  const bx=leftEdge(Math.max(0,box.start-first)), by=y(box.upper);
+  const bw=leftEdge(Math.min(rows.length,box.end-first+1))-bx, bh=y(box.lower)-by;
+  ctx.fillStyle='rgba(76,176,213,.19)';ctx.fillRect(bx,by,bw,bh);
+  ctx.strokeStyle='#287897';ctx.strokeRect(bx,by,bw,bh);
+ }
+ function leftEdge(i){return 4+i*step}
  rows.forEach((b,i)=>{
   const color=b.Close>=b.Open?'#c62e37':'#087e55';
   stroke(x(i),y(b.High),x(i),y(b.Low),color);
@@ -187,17 +239,38 @@ function draw(){
    stroke(x(i-1),y(rows[i-1][key]),x(i),y(rows[i][key]),color);
  }
  ctx.setLineDash([]);ctx.lineWidth=1;ctx.fillStyle='#374151';ctx.fillText('出来高',4,240);
+ for(const box of inView){
+  if(box.exit===null||box.exit<first||box.exit>last)continue;
+  const i=box.exit-first, up=rows[i].Close>box.upper;
+  const cx=x(i), cy=y(rows[i].Close), sign=up?1:-1;
+  ctx.fillStyle='#165e7c';ctx.beginPath();ctx.moveTo(cx,cy-sign*5);
+  ctx.lineTo(cx-4,cy+sign*3);ctx.lineTo(cx+4,cy+sign*3);ctx.closePath();ctx.fill();
+ }
  for(const i of [0,Math.floor(rows.length/2),rows.length-1]){
   const label=rows[i].date.slice(5);ctx.fillText(label,Math.min(edge-31,Math.max(2,x(i)-15)),308);
  }
  const b=bars[picked],pos=x(picked-start);
  ctx.setLineDash([3,3]);stroke(pos,5,pos,292,'#505866');stroke(2,y(b.Close),edge,y(b.Close),'#68717d');ctx.setLineDash([]);
  document.querySelector('#ohlc').textContent=b.date+'　終値 '+fmt(b.Close)+' __UNIT__';
+ const dayIndex=picked+offset;
+ const box=inView.find(box=>box.start<=dayIndex&&dayIndex<=(box.exit??box.end));
+ const info=document.querySelector('#boxInfo');
+ info.hidden=!showBoxes;
+ if(!box)info.textContent='この日に確定済みのボックスはありません。';
+ else if(dayIndex<box.confirmed)info.textContent='ボックス形成期間（この日時点では未確定）';
+ else{
+  const status=dayIndex===box.exit?(b.Close>box.upper?'▲ 終値で上抜け':'▼ 終値で下抜け'):
+   (dayIndex===box.confirmed?'ボックス確定':'ボックス内');
+  info.textContent=status+'　上限 '+fmt(box.upper)+' __UNIT__ ／ 下限 '+fmt(box.lower)+' __UNIT__';
+ }
+ boxButton.setAttribute('aria-pressed',showBoxes);
  document.querySelector('#values').textContent='始 '+fmt(b.Open)+'　高 '+fmt(b.High)+'　安 '+fmt(b.Low)+'　出来高 '+(b.Volume===null?'未取得':b.Volume.toLocaleString('ja-JP')+'株');
  for(const [n,el] of ranges)el.setAttribute('aria-pressed',n===count);
  for(const [key,el] of lines)el.setAttribute('aria-pressed',visible.has(key));
- canvas.onclick=e=>{const i=Math.floor((e.clientX-canvas.getBoundingClientRect().left-4)/step);
-  picked=start+Math.max(0,Math.min(rows.length-1,i));draw();};
+ function selectBar(e){const i=Math.floor((e.clientX-canvas.getBoundingClientRect().left-4)/step);
+  const next=start+Math.max(0,Math.min(rows.length-1,i));if(next!==picked){picked=next;draw()}}
+ canvas.onclick=selectBar;
+ canvas.onpointermove=e=>{if(e.pointerType==='mouse')selectBar(e)};
  canvas.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();
   picked=Math.max(start,Math.min(bars.length-1,picked+(e.key==='ArrowLeft'?-1:1)));draw();};
 }
