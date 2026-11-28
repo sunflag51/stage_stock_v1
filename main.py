@@ -12,7 +12,7 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第6版：既存売買・保有管理と米国11セクター回復直前の観察")
+    st.caption("統合第7版：既存売買・保有管理と米国11セクター回復の裏付け")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -767,7 +767,7 @@ def recovery_watch_metrics(prices,ret,rel):
     return table,history
 
 
-def recovery_watch_display(prices,ret,rel):
+def recovery_watch_display(prices,ret,rel,metrics):
     from html import escape
     table,history=recovery_watch_metrics(prices,ret,rel)
     st.markdown('**回復条件がそろう直前のセクター｜毎日確認する候補**')
@@ -815,6 +815,134 @@ def recovery_watch_display(prices,ret,rel):
         parts.append(f'<text x="{x0+j*w}" y="{h-14}" font-size="9" text-anchor="{"end" if j==len(recent)-1 else "start"}" fill="#111">{recent.index[j].strftime("%m/%d")}</text>')
     parts.append('</svg>'); sector_svg(''.join(parts),h+4)
     st.caption('数字は成立条件数（0〜4）。×は不足。4が2営業日連続で確認済みになります。色・条件数は上昇確率ではありません。')
+    lines.extend(recovery_evidence_display(table,metrics))
+    return lines
+
+
+# ---------- 回復の裏付け：短期4条件とは独立した参考評価 ----------
+def recovery_evidence_metrics(watch, metrics):
+    """Keep short-term count, change, weekly relative strength and CMF separate."""
+    records=[]
+    for _,r in watch.iterrows():
+        v=metrics.get(r.ETF,{})
+        longrs=v.get('longrs',np.nan); cmf=v.get('cmf',np.nan)
+        change=r.前日差; n=r.成立数
+        direction=('不明' if not np.isfinite(change) else '改善' if change>0 else '悪化' if change<0 else '条件数横ばい')
+        long_ok=np.isfinite(longrs); cmf_ok=np.isfinite(cmf)
+        if not (long_ok and cmf_ok):
+            support='裏付け判定保留'; support_count=np.nan
+        else:
+            support_count=int(longrs>0)+int(cmf>.05)
+            if longrs>0 and cmf>.05: support='長期RS・買い圧力とも良好'
+            elif longrs>0 and cmf<-.05: support='長期RS良好・売り圧力警戒'
+            elif longrs>0: support='長期RS良好・CMF中立'
+            elif cmf>.05: support='買い圧力良好・長期RS未回復'
+            elif cmf<-.05: support='長期RS未回復・売り圧力警戒'
+            else: support='長期RS未回復・CMF中立'
+        if not np.isfinite(n):
+            comment='短期条件のデータ不足。再取得して確認。'
+        elif n==4:
+            comment=('短期4条件を連続確認。維持を観察。' if r.状態=='連続成立確認済み' else
+                     '当日の4条件は成立。前営業日データ不足。' if r.状態=='4条件成立・前日不明' else
+                     '当日の4条件は成立。次の営業日も維持するか確認。')
+        elif n==3:
+            comment='あと1条件。ただし成立数は前営業日より減少。' if direction=='悪化' else 'あと1条件。未成立の項目を確認。'
+        else:
+            comment='短期条件の裏付けはまだ少ない。'
+        if np.isfinite(n):
+            if not long_ok or not cmf_ok: comment+=' 長期RS・CMFの不足を確認。'
+            else:
+                if longrs<=0: comment+=' 長期RSが0%を超えるか確認。'
+                if cmf<-.05: comment+=' 売り圧力が残るためCMFが−0.05以上に改善するか確認。'
+                elif cmf<=.05: comment+=' CMFが+0.05を超えるか観察。'
+                else: comment+=' CMFの買い圧力維持を観察。'
+        records.append(dict(ETF=r.ETF,業種=r.業種,短期状態=r.状態,成立数=n,前日成立数=r.前日成立数,前日差=change,改善方向=direction,長期RS=longrs,CMF=cmf,CMF判定=cmf_label(cmf),裏付け数=support_count,裏付け=support,確定週=v.get('week','なし'),RS勢い=r.RS勢い,コメント=comment,次の確認=r.次の確認))
+    # Display order only: more short-term conditions, then change in count, then RS momentum.
+    # No combined investment score; missing values remain missing.
+    return pd.DataFrame(records).sort_values(['成立数','前日差','RS勢い','ETF'],ascending=[False,False,False,True],na_position='last')
+
+
+def recovery_evidence_matrix(table):
+    from html import escape
+    h=43+len(table)*42
+    parts=[f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 {h}" width="100%" height="{h}" style="max-width:680px;display:block;margin:auto;color:#111">']
+    for x,label in [(7,'セクター'),(108,'短期条件'),(180,'前日差'),(251,'長期RS'),(325,'CMF')]:
+        parts.append(f'<text x="{x}" y="15" font-size="11" text-anchor="{"start" if x==7 else "middle"}">{label}</text>')
+    for i,(_,r) in enumerate(table.iterrows()):
+        y=27+i*42
+        n,d,l,c=r.成立数,r.前日差,r.長期RS,r.CMF
+        parts.append(f'<rect x="2" y="{y-4}" width="356" height="39" rx="3" fill="{"#f8fafc" if i%2==0 else "#fff"}"/><text x="7" y="{y+11}" font-size="12" font-weight="bold">{escape(r.ETF)}</text><text x="7" y="{y+26}" font-size="10">{escape(r.業種)}</text>')
+        for j in range(4):
+            color='#94a3b8' if not np.isfinite(n) else '#dc2626' if j<n else '#e5e7eb'
+            parts.append(f'<rect x="{80+j*14}" y="{y+1}" width="12" height="11" rx="2" fill="{color}"/>')
+        label=f'{int(n)}/4' if np.isfinite(n) else '不足'
+        parts.append(f'<text x="107" y="{y+26}" text-anchor="middle" font-size="11">{label}</text>')
+        vals=[(180,d,f'{d:+.0f}' if np.isfinite(d) else '不足',d>0,d<0), (251,l,f'{l:+.2f}%' if np.isfinite(l) else '不足',l>0,l<0),(325,c,f'{c:+.3f}' if np.isfinite(c) else '不足',c>.05,c<-.05)]
+        for x,value,label,pos,neg in vals:
+            bg,fg=('#fee2e2','#991b1b') if pos else ('#d1fae5','#166534') if neg else ('#e5e7eb','#475569')
+            if not np.isfinite(value): bg,fg='#e5e7eb','#475569'
+            parts.append(f'<rect x="{x-32}" y="{y+1}" width="64" height="25" rx="4" fill="{bg}"/><text x="{x}" y="{y+17}" text-anchor="middle" font-size="11" font-weight="bold" fill="{fg}">{label}</text>')
+    parts.append('</svg>'); sector_svg(''.join(parts),h+4)
+
+
+def recovery_evidence_scatter(table):
+    from html import escape
+    valid=table[table.成立数.notna() & table.長期RS.notna() & np.isfinite(table.長期RS)]
+    if valid.empty:
+        st.info('短期条件・長期RSを両方比較できるセクターがありません。'); return
+    # Five discrete x positions; labels are moved vertically when close, with leader lines.
+    top,bottom=26,286
+    lo=min(0.,float(valid.長期RS.min())); hi=max(0.,float(valid.長期RS.max()))
+    pad=max(1.,(hi-lo)*.13); lo-=pad; hi+=pad
+    def py(v): return bottom-(v-lo)/(hi-lo)*(bottom-top)
+    def px(n): return 49+69*int(n)
+    parts=['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 335" width="100%" height="335" style="max-width:680px;display:block;margin:auto;color:#111">','<text x="5" y="13" font-size="11">長期RS（%）</text>']
+    for n in range(5):
+        x=px(n); parts.append(f'<line x1="{x}" y1="{top}" x2="{x}" y2="{bottom}" stroke="#e2e8f0"/><text x="{x}" y="305" font-size="11" text-anchor="middle">{n}/4</text>')
+    ticks=sorted(set([lo+pad,0.,hi-pad]))
+    for v in ticks:
+        y=py(v); parts.append(f'<line x1="38" y1="{y:.1f}" x2="350" y2="{y:.1f}" stroke="{"#64748b" if v==0 else "#e2e8f0"}" stroke-dasharray="3 3"/><text x="34" y="{y+4:.1f}" font-size="9" text-anchor="end">{v:.1f}</text>')
+    for n,g in valid.groupby('成立数'):
+        items=sorted([(py(r.長期RS),r) for _,r in g.iterrows()],key=lambda a:a[0]); ys=[]
+        for y,r in items: ys.append(max(y-9,top+5,ys[-1]+17 if ys else top+5))
+        if ys and ys[-1]>bottom-4:
+            ys[-1]=bottom-4
+            for j in range(len(ys)-2,-1,-1): ys[j]=min(ys[j],ys[j+1]-17)
+        for (y,r),label_y in zip(items,ys):
+            x=px(n); c=r.CMF; d=r.前日差
+            color='#94a3b8' if not np.isfinite(c) else '#dc2626' if c>.05 else '#168568' if c<-.05 else '#64748b'
+            arrow='?' if not np.isfinite(d) else '↑' if d>0 else '↓' if d<0 else '→'
+            title=escape(f'{r.ETF} {r.業種}：{int(n)}/4、長期RS {r.長期RS:+.2f}%、CMF {c:+.3f}、前日差 {arrow}')
+            parts.append(f'<line x1="{x}" y1="{y:.1f}" x2="{x}" y2="{label_y:.1f}" stroke="#64748b" stroke-width="0.8"/><circle cx="{x}" cy="{y:.1f}" r="4.8" fill="{color}" stroke="#fff"><title>{title}</title></circle><text x="{x}" y="{label_y:.1f}" font-size="10" text-anchor="middle" font-weight="bold" paint-order="stroke" stroke="white" stroke-width="2" fill="#111">{r.ETF}{arrow}</text>')
+    parts.append('<text x="190" y="326" font-size="11" text-anchor="middle">短期回復の成立条件数 →</text></svg>'); sector_svg(''.join(parts),339)
+    if len(valid)<len(table): st.caption('短期成立数または長期RSが不足したセクターは散布図から除外（一覧では不足と表示）。')
+
+
+def recovery_evidence_display(watch, metrics):
+    table=recovery_evidence_metrics(watch,metrics)
+    st.markdown('**回復の裏付け｜短期・改善方向・長期RS・CMFを一画面で比較**')
+    st.caption('短期4条件と、長期RS・CMFの裏付け2項目は別々に評価。前日差は成立数の増減であり、株価の騰落ではありません。比較期間の選択に依存しない固定基準です。')
+    recovery_evidence_matrix(table)
+    st.caption('赤＝良好・改善、緑＝弱さ・悪化、灰＝中立・横ばい・不足（数値または「不足」で区別）。長期RSは確定週足の52週平均に対する相対強度の乖離。CMFは+0.05超が買い圧力、−0.05未満が売り圧力。資金流入額ではありません。')
+    st.markdown('**短期回復と長期RSの位置関係**')
+    recovery_evidence_scatter(table)
+    st.caption('右ほど短期条件が多く、上ほど長期RSが高い。点の赤＝買い圧力、緑＝売り圧力、濃灰＝中立、薄灰＝不足。↑改善・↓悪化・→条件数横ばい・?前日不明。ラベルの位置は読みやすさのため調整し、点が実際の数値を示します。')
+    lines=['【回復の裏付け】短期4条件・前営業日差・長期RS・CMF（固定基準。売買条件・上昇確率ではない）']
+    def names(mask):
+        return '、'.join(table.loc[mask,'ETF']+' '+table.loc[mask,'業種']) or '該当なし'
+    for label,mask in [('短期4条件かつ裏付け2項目良好',(table.成立数==4)&(table.裏付け数==2)),('短期4条件・連続確認待ち',table.短期状態=='4条件成立・連続確認待ち'),('成立数が改善',table.前日差>0),('成立数が悪化',table.前日差<0)]:
+        text=label+'：'+names(mask); st.write(text); lines.append(text)
+    def fmt(x,pattern): return format(x,pattern) if np.isfinite(x) else '不足'
+    for _,r in table.iterrows():
+        n=fmt(r.成立数,'.0f'); prev=fmt(r.前日成立数,'.0f'); support=fmt(r.裏付け数,'.0f')
+        text=f'{r.ETF} {r.業種}｜{r.短期状態}｜短期 {n}/4（前営業日 {prev}/4、{r.改善方向} {fmt(r.前日差,"+.0f")}）｜長期RS {fmt(r.長期RS,"+.2f")}%（確定週 {r.確定週}）／CMF {fmt(r.CMF,"+.3f")}（{r.CMF判定}）｜裏付け {support}/2：{r.裏付け}｜{r.コメント}｜短期の次の確認：{r.次の確認}'
+        lines.append(text)
+        with st.expander(f'{r.ETF} {r.業種}｜{n}/4・{r.改善方向}｜裏付け {support}/2'):
+            st.write(r.短期状態+'／'+r.裏付け)
+            st.write(f'前営業日 {prev}/4 → 現在 {n}/4（差 {fmt(r.前日差,"+.0f")}）')
+            st.write(f'長期RS {fmt(r.長期RS,"+.2f")}%（確定週 {r.確定週}）／CMF {fmt(r.CMF,"+.3f")}（{r.CMF判定}）')
+            st.write(r.コメント); st.write('短期の次の確認：'+r.次の確認)
+    st.caption('裏付け数は長期RS>0とCMF>+0.05の成立数。0/2でも両方が悪化とは限りません。いずれか不足なら裏付け数は判定保留。並び順は短期成立数→前日差→20日RS勢い→ETF記号で、購入順位ではありません。')
     return lines
 
 
@@ -840,7 +968,7 @@ def early_sector_signals(prices,ret,rel,start):
     return pd.DataFrame(rows).sort_values('_sort',kind='stable',na_position='last').drop(columns='_sort')
 
 
-def market_recovery_display(data,prices,ret,rel,rows):
+def market_recovery_display(data,prices,ret,rel,rows,metrics):
     st.subheader('⑦ 市場の急落・底打ち観察｜早く回復したセクター')
     st.caption('独自の参考ルール。底打ち・セリングクライマックスの確定、将来の上昇確率、売買指示ではありません。SPYとセクターの調整済み日足を使用。')
     m=market_recovery_metrics(data['SPY'],prices,ret,rows); lines=['【市場急落・回復観察】',m['state']]
@@ -871,7 +999,7 @@ def market_recovery_display(data,prices,ret,rel,rows):
         text=f'{label}：{status}｜現在 {fmt(current)}{unit}／基準 {target:.2f}{unit}'
         st.write(('⚪ ' if ok is None else '✅ ' if ok else '🟠 ')+text); lines.append(text)
     st.caption(f'主要ETF比較可能 {m["evalid"]}/4、セクター比較可能 {m["count"]}/11。項目数は市場回復の確率ではありません。ETFの広がりであり個別構成銘柄の騰落数ではありません。')
-    lines.extend(recovery_watch_display(prices,ret,rel))
+    lines.extend(recovery_watch_display(prices,ret,rel,metrics))
     st.markdown('**急落後に早く強くなったセクター｜初回確認日順**')
     st.caption('固定条件：5日株価>0、5日RS>0、終値≥20日線、20日RS変化率の5日前差≥+1pt が2営業日連続。2日目に確認し、後から初日へさかのぼりません。現在の強さ・CMF・週足判定は別途確認。')
     start=m['start']; manual=st.checkbox('観察開始日を自分で指定する（急落未検出時にも使用可能）',value=False,key='early_manual')
@@ -1002,7 +1130,7 @@ def sector_dashboard(anchor, now):
     else:
         macro_data,macro_lines=[],['市場環境：表示オフ']
     summary_lines=integrated_market_display(market_diagnosis(prices,ret,metrics,table,macro_data))
-    recovery_lines=market_recovery_display(data,prices,ret,rel,macro_data)
+    recovery_lines=market_recovery_display(data,prices,ret,rel,macro_data,metrics)
     st.markdown('**ChatGPTへの相談文（コピー）**')
     lines=[f'【米国11セクター比較・相談】 選択日 {anchor}／SPY最終日 {day}／{period}営業日／比較可能 {count}/11',f'SPY {market_return:+.2f}%' if np.isfinite(market_return) else 'SPY不足','株価上昇かつ市場より強い：'+names(pos),'市場より強いが株価上昇なし：'+names(defensive),'市場より弱い：'+names(weak),'買い圧力も一致：'+names(pressure), 'RS勢い改善：'+names(improving),'RS勢い悪化：'+names(worsening),'RS勢いほぼ横ばい：'+names(flat),notice,*macro_lines]
     for t,row in table.iterrows():
