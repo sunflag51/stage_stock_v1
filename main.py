@@ -12,7 +12,7 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第2版：既存売買・保有管理と米国11セクター局面診断")
+    st.caption("統合第3版：既存売買・保有管理と米国11セクター局面診断")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -20,6 +20,27 @@ symbol=st.sidebar.text_input("銘柄", "NVDA" if us else "7203",key=market).stri
 symbol=unicodedata.normalize("NFKC",symbol)
 if not symbol: st.stop()
 if not us and "." not in symbol: symbol+=".T"
+def us_short_session(day):
+    # NYSE published 2026–2028 calendar; Thanksgiving Friday rule for other years.
+    day=pd.Timestamp(day).date()
+    if day.year in (2026,2027,2028):
+        return day.isoformat() in {'2026-11-27','2026-12-24','2027-11-26','2028-07-03','2028-11-24'}
+    return day.month==11 and day.weekday()==4 and 23<=day.day<=29
+
+
+def us_volume_notice(day, dates):
+    day=pd.Timestamp(day)
+    recent=pd.DatetimeIndex(dates).normalize()
+    week=recent[(recent>=day-pd.Timedelta(days=day.weekday())) & (recent<=day)]
+    last20=recent[recent<=day][-20:]
+    short=[str(d.date()) for d in last20 if us_short_session(d)]
+    notes=[]
+    if us_short_session(day): notes.append('当日は米国13時終了の短縮取引。日出来高倍率を通常日と単純比較しないでください。')
+    if day.weekday()==4 and len(week)<5: notes.append(f'当週は取得日足{len(week)}本（休場・欠損の可能性）。週出来高は通常5日週と単純比較しないでください。')
+    if short: notes.append('直近20本に短縮取引日 '+ '、'.join(short)+' を含みます。CMFは取引時間補正なし。')
+    return ' '.join(notes)
+
+
 def confirmed_through(now, ticker):
     if ticker.endswith(".T"):
         local = now.tz_convert("Asia/Tokyo")
@@ -31,7 +52,7 @@ def confirmed_through(now, ticker):
             # Use prior-day FX bars while the current currency day is in progress.
             return local.date() - timedelta(days=1)
         # The Friday after the fourth Thursday of November is a 13:00 close.
-        if local.month == 11 and local.weekday() == 4 and 23 <= local.day <= 29:
+        if us_short_session(local.date()):
             close_minutes = 13 * 60
     return local.date() if local.hour * 60 + local.minute >= close_minutes else local.date() - timedelta(days=1)
 
@@ -117,6 +138,32 @@ def sector_cmf(frame):
     return (m*vol).rolling(20,min_periods=20).sum()/vol.rolling(20,min_periods=20).sum()
 
 
+def rs_momentum_label(x):
+    if not np.isfinite(x): return '不足'
+    if x>=3: return '大きく改善'
+    if x>=1: return '改善'
+    if x<=-3: return '大きく悪化'
+    if x<=-1: return '悪化'
+    return 'ほぼ横ばい'
+
+
+def cmf_label(x):
+    if not np.isfinite(x): return '不足'
+    if x>=.2: return '強い買い圧力'
+    if x>.05: return '買い圧力優勢'
+    if x<=-.2: return '強い売り圧力'
+    if x<-.05: return '売り圧力優勢'
+    return '中立'
+
+
+def weekly_phase_checks(v):
+    checks=[('直近4確定週の終値が各週30週線超',v['above4']==1, '成立' if v['above4']==1 else '未成立'),
+            ('30週線4週前比 > 0%',v['w4']>0,f'{v["w4"]:+.2f}%'),
+            ('30週線前週比 ≥ −0.1%',v['w1']>=-.1,f'{v["w1"]:+.2f}%'),
+            ('日足終値 ≥ 50日線',v['close']>=v['ma50'],f'{v["close"]:.2f} / {v["ma50"]:.2f}')]
+    return checks
+
+
 def sector_state(a, r):
     if not np.isfinite(a) or not np.isfinite(r): return '判定保留'
     if r>0: return '株価上昇・市場より強い' if a>0 else '市場より強いが株価は上昇せず'
@@ -168,7 +215,8 @@ SECTOR_PHASES = {
     '初期回復型': ('#2563eb', '中長期の上昇条件は未完成ですが、短期の回復に複数の裏付けがあります。'),
     '一時反発型': ('#a16207', '短期反発は見られますが、中期の支持や買い圧力などの裏付けが不足しています。'),
     '上昇鈍化型': ('#7c3aed', '中長期の上昇条件は維持していますが、短期の勢い・支持・売買圧力に弱さがあります。'),
-    '下落継続型': ('#166534', '中長期の上昇条件が未成立で、株価・相対強度も弱い状態です。'),
+    '長期支持あり・短期急落型': ('#7c2d12', '長期の支持・相対強度は残っていますが、短期株価とRSが弱く、50日線を下回っています。'),
+    '下落継続型': ('#166534', '短期株価・相対強度が弱く、長期支持の条件もそろっていません。'),
     '方向確認待ち': ('#475569', '上昇・回復・下落の条件が混在しています。'),
     '判定保留': ('#64748b', '必要なデータが不足しているため状態を決められません。'),
 }
@@ -178,7 +226,10 @@ def sector_phase_rule(v):
     required=('close','ma20','ma50','ma200','wclose','wma','w1','w4','above4','ret5','ret20','rs20','gap','delta','longrs','cmf','cmf_delta')
     if any(not np.isfinite(v.get(k,np.nan)) for k in required):
         return '判定保留','日足・確定週足・RS・CMFのいずれかが不足。','不足データを再取得し、比較最終日を確認。'
-    up=(v['above4']==1 and v['w4']>0 and v['w1']>=-.1 and v['close']>=v['ma50'])
+    checks=weekly_phase_checks(v)
+    up=all(ok for _,ok,_ in checks)
+    weekly_missing='／'.join(f'{name}（{value}）' for name,ok,value in checks if not ok)
+    weekly_reason='上昇条件未成立：'+weekly_missing
     short=(v['close']>=v['ma20'] and v['ret20']>0 and v['rs20']>0 and v['gap']>=0)
     weak=[]
     if v['close']<v['ma20']: weak.append('20日線割れ')
@@ -198,13 +249,15 @@ def sector_phase_rule(v):
         if v['close']<v['ma50']: missing.append('50日線未回復')
         if v['ret5']<=0: missing.append('5日株価が上昇していない')
         if v['cmf']<-.05: missing.append('売り圧力優勢')
-        if v['delta']<0: missing.append('RS勢いが低下')
+        if v['delta']<=-1: missing.append('RS勢いが1pt以上低下')
         if not missing:
-            return '初期回復型','短期上昇・RSプラス・50日線以上・売り圧力警戒なし／週足上昇条件は未完成','直近4確定週が30週線超、30週線4週前比プラス・前週比−0.1%以上、長期RSプラスを確認。'
-        return '一時反発型','短期上昇・RSプラス／'+'、'.join(missing),'50日線以上・5日株価プラス・CMF−0.05以上・RS勢い0pt以上を確認。次に週足の改善。'
+            return '初期回復型','短期上昇・RSプラス・50日線以上・売り圧力警戒なし／'+weekly_reason,'直近4確定週が30週線超、30週線4週前比プラス・前週比−0.1%以上、長期RSプラスを確認。'
+        return '一時反発型','短期上昇・RSプラス／'+'、'.join(missing)+'／'+weekly_reason,'50日線以上・5日株価プラス・CMF−0.05以上・RS勢い−1pt超を確認。次に未成立の週足条件を確認。'
     if v['close']<v['ma50'] and v['ret20']<0 and v['rs20']<0:
-        return '下落継続型','週足上昇条件未成立／50日線割れ・20日株価とRSがマイナス','20日線回復・20日株価とRSプラス・RS平均以上をまず確認。'
-    return '方向確認待ち','週足上昇条件未成立／短期上昇・相対強度・中期支持の条件が混在','20日線以上・20日株価とRSプラス・RS平均以上、続いて50日線回復を確認。'
+        if v['wclose']>v['wma'] and v['w4']>0 and v['w1']>=-.1 and v['longrs']>0:
+            return '長期支持あり・短期急落型','確定週終値が30週線超・30週線4週前比プラス・長期RSプラス／50日線割れ・20日株価とRSがマイナス','まず20日線・50日線の回復、20日株価とRSプラス、CMF−0.05以上を確認。'
+        return '下落継続型',weekly_reason+'／50日線割れ・20日株価とRSがマイナス','20日線回復・20日株価とRSプラス・RS平均以上をまず確認。'
+    return '方向確認待ち',weekly_reason+'／短期上昇・相対強度・中期支持の条件が混在','20日線以上・20日株価とRSプラス・RS平均以上、続いて50日線回復を確認。'
 
 
 def sector_phase_metrics(f, prices, rs, ret, rel, t):
@@ -251,9 +304,12 @@ def sector_phase_display(table, metrics):
         st.markdown('**'+title+'**')
         st.dataframe(pd.DataFrame([(label,fmt(k,style)) for label,k,style in pairs],columns=['指標','現在値']),hide_index=True,use_container_width=True)
     st.write('直近4確定週の終値が30週線超：'+('成立' if v['above4']==1 else '未成立' if v['above4']==0 else '不足'))
+    if all(np.isfinite(v[k]) for k in ('above4','w4','w1','close','ma50')):
+        st.dataframe(pd.DataFrame([(n,val,'成立' if ok else '未成立') for n,ok,val in weekly_phase_checks(v)],columns=['上昇継続の条件','現在値','判定']),hide_index=True,use_container_width=True)
+    st.write(f'20日RSの勢い：{rs_momentum_label(v["delta"])} ／ CMF：{cmf_label(v["cmf"])}')
     with st.expander('判定ルール（初心者向け）'):
         st.write('週足上昇：直近4週終値が各週30週線超、30週線4週前比プラス、前週比−0.1%以上、日足終値が50日線以上。短期上昇：終値が20日線以上、20日株価・RSプラス、RSが20日平均以上。')
-        st.write('上昇鈍化を先に判定し、悪化がなければ加速または継続。週足上昇未成立でも短期上昇があれば、50日線・5日株価・CMF・RS勢いで初期回復か一時反発に分類します。その他は下落継続または方向確認待ち。')
+        st.write('上昇鈍化を先に判定し、悪化がなければ加速または継続。週足上昇未成立でも短期上昇があれば、50日線・5日株価・CMF・RS勢いで初期回復か一時反発に分類します。その他は長期支持あり・短期急落、下落継続、方向確認待ちに区別します。')
         st.write('RS勢いは20日RS変化率の5営業日前との差。±1pt、CMF±0.05、週線−0.1%は独自の参考基準です。200日線は参考表示のみ。')
 
 
@@ -286,6 +342,22 @@ def sector_bars(table, market_return, period):
     parts.append('</svg>'); sector_svg(''.join(parts),height+4)
 
 
+def sector_recovery_bars(table):
+    from html import escape
+    vals=table['RS勢い変化'].dropna().sort_values(ascending=False)
+    if vals.empty: return
+    bound=max(3.,float(vals.abs().max())); scale=100/bound
+    h=36+len(vals)*27
+    parts=[f'<svg viewBox="0 0 350 {h}" width="100%" height="{h}" xmlns="http://www.w3.org/2000/svg" style="max-width:650px;display:block;margin:auto">',
+           f'<rect x="{180-scale:.2f}" y="15" width="{2*scale:.2f}" height="{h-27}" fill="#e5e7eb"/>',
+           f'<line x1="180" x2="180" y1="12" y2="{h-12}" stroke="#777" stroke-dasharray="3 3"/>']
+    for i,(t,v) in enumerate(vals.items()):
+        y=18+i*27; color='#dc2626' if v>=1 else '#168568' if v<=-1 else '#64748b'
+        x=180+min(0,v)*scale; w=max(.5,abs(v)*scale)
+        parts.append(f'<text x="5" y="{y+12}" font-size="12" fill="#111">{escape(t)}</text><rect x="{x:.2f}" y="{y}" width="{w:.2f}" height="15" rx="2" fill="{color}"/><text x="{290 if v>=0 else 70}" y="{y+12}" text-anchor="{"start" if v>=0 else "end"}" font-size="11" fill="#111">{v:+.2f}pt</text>')
+    parts.append('</svg>'); sector_svg(''.join(parts),h+4)
+
+
 def sector_heatmap(ranks, table):
     from html import escape
     ranks=ranks.tail(30)
@@ -306,13 +378,89 @@ def sector_heatmap(ranks, table):
     parts.append('</svg>'); sector_svg(''.join(parts),height+3)
 
 
+MACRO_ITEMS={
+    'QQQ':('NASDAQ100 ETF','etf'), 'DIA':('ダウ30 ETF','etf'), 'IWM':('小型株 ETF','etf'),
+    'RSP':('S&P500均等加重 ETF','etf'), '^VIX':('VIX指数','vix'), '^TNX':('米国10年金利','yield'),
+    'ES=F':('S&P500先物','future'), 'NQ=F':('NASDAQ100先物','future'),
+    'JPY=X':('ドル円','fx'), 'GC=F':('金先物','future'), 'CL=F':('原油先物','future')}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def macro_download(day):
+    import yfinance as yf
+    tickers=list(MACRO_ITEMS)
+    args=dict(start=day-timedelta(days=120),end=day+timedelta(days=1),interval='1d',auto_adjust=True,progress=False,timeout=15)
+    data={}
+    try: batch=yf.download(tickers,**args,threads=True,group_by='ticker')
+    except Exception: batch=None
+    for t in tickers:
+        try:
+            if batch is None or not isinstance(batch.columns,pd.MultiIndex) or not any(t in batch.columns.get_level_values(i) for i in range(batch.columns.nlevels)): raise ValueError('missing')
+            data[t]=clean_quotes(batch,t)
+        except Exception:
+            try: data[t]=clean_quotes(yf.download(t,**args,threads=False),t)
+            except Exception: pass
+    return data
+
+
+def macro_rows(data, day, prices):
+    rows=[]; day=pd.Timestamp(day)
+    for t,(name,kind) in MACRO_ITEMS.items():
+        # Non-equity daily bars can close after the stock session. Use previous calendar day.
+        cutoff=day if kind=='etf' else day-pd.Timedelta(days=1)
+        f=data.get(t); q=f.Close.loc[:cutoff].dropna() if f is not None else pd.Series(dtype=float)
+        if kind=='etf': q=q.reindex(prices.index[prices.index<=cutoff])
+        valid=len(q)>0 and pd.notna(q.iloc[-1])
+        last=q.last_valid_index() if len(q) else None
+        stale=not valid or last is None or (cutoff-last).days>4
+        value=float(q.iloc[-1]) if valid else np.nan
+        def change(n):
+            if stale or len(q)<=n or not q.iloc[-n-1:].notna().all(): return np.nan
+            old=float(q.iloc[-n-1]); return value-old if kind in ('yield','vix') else (value/old-1)*100 if old>0 else np.nan
+        rows.append(dict(t=t,name=name,kind=kind,value=value,d1=change(1),d5=change(5),d20=change(20),date=str(last.date()) if last is not None else 'なし',stale=stale))
+    return rows
+
+
+def macro_display(day, prices, ret):
+    st.subheader('市場環境｜先物・VIX・金利（参考）')
+    st.caption('日足の参考情報。先物・VIX・金利・為替は株式引け後の情報混入を避けるため、SPY比較日より前の日付だけを使用します。リアルタイムや寄り前の先物ではありません。')
+    with st.spinner('市場環境データを取得しています…'):
+        data=macro_download(day)
+    rows=macro_rows(data,day,prices)
+    def fmt(x): return f'{x:+.2f}' if np.isfinite(x) else '不足'
+    view=[]; lines=[]
+    for r in rows:
+        unit='ポイント' if r['kind']=='vix' else '％ポイント' if r['kind']=='yield' else '%'
+        val=f'{r["value"]:.2f}'+('%' if r['kind']=='yield' else '') if np.isfinite(r['value']) else '不足'
+        status='不足・古いデータ' if r['stale'] else '参考'
+        view.append([r['name']+' ('+r['t']+')',val,fmt(r['d1']),fmt(r['d5']),fmt(r['d20']),unit,r['date'],status])
+        lines.append(f'{r["name"]} {r["t"]}：{val}／1・5・20本変化 {fmt(r["d1"])}/{fmt(r["d5"])}/{fmt(r["d20"])} {unit}／日付 {r["date"]}／{status}')
+    st.dataframe(pd.DataFrame(view,columns=['指標','値','1本変化','5本変化','20本変化','変化単位','取得日','状態']),hide_index=True,use_container_width=True)
+    v=next(r for r in rows if r['t']=='^VIX'); y=next(r for r in rows if r['t']=='^TNX')
+    msg=[]
+    if not v['stale'] and np.isfinite(v['value']):
+        msg.append('VIX：'+('変動拡大に強い注意' if v['value']>=30 else '変動に注意' if v['value']>=20 else '比較的低い変動予想')+'（独自の目安。上昇・下落方向は予測しません）')
+    else: msg.append('VIX：判定保留')
+    if np.isfinite(y['d5']): msg.append(f'10年金利：5本で{y["d5"]:+.2f}％ポイント。金利上昇は不動産・公益等の負担になる場合がありますが、因果関係は断定できません。')
+    else: msg.append('10年金利：変化判定保留')
+    rsp=next(r for r in rows if r['t']=='RSP'); spy=ret[20].SPY.iloc[-1]
+    if np.isfinite(rsp['d20']) and np.isfinite(spy) and rsp['date']==str(day):
+        # day is a datetime.date in the caller; both ETF series share SPY sessions.
+        gap=((1+rsp['d20']/100)/(1+spy/100)-1)*100
+        msg.append(f'RSP対SPY 20日RS {gap:+.2f}%：'+('均等加重が優勢（幅広い銘柄の強さの参考）' if gap>0 else '均等加重の優位性なし'))
+    else: msg.append('RSP対SPY：判定保留')
+    for m in msg: st.write(m)
+    st.caption('先物は限月切替の影響を受けます。各指標の本数・日付は異なる場合があります。無料データは遅延・欠損があります。経済指標発表日程・2年金利は未対応。売買条件には反映しません。')
+    return ['【市場環境・参考】',*lines,*msg,'非株式指標はSPY比較日より前の日足。先物は限月切替の影響あり。']
+
+
 def sector_dashboard(anchor, now):
     st.title('米国11セクター｜強弱・資金の動き')
     st.caption('SPYを米国大型株市場の基準として、配当調整済み日足を比較します。実際のETF資金流入額ではありません。')
     through=min(anchor,confirmed_through(now,'SPY'))
     period=st.radio('比較期間（営業日）',[5,20,60],index=1,horizontal=True,key='sector_period')
     if st.button('11セクターのデータを再取得',key='sector_refresh'):
-        sector_download.clear(); st.rerun()
+        sector_download.clear(); macro_download.clear(); st.rerun()
     with st.spinner('SPYと11セクターを取得しています…'):
         data,errors=sector_download(through)
     if 'SPY' not in data or data['SPY'].empty:
@@ -327,7 +475,11 @@ def sector_dashboard(anchor, now):
     if day!=anchor: st.info('選択日とSPY最終日が異なります。休場・取引中・配信遅延の可能性があります。最新の市場状態とは限りません。')
     if any(not f.empty and f.index[-1]>prices.index[-1] for t,f in data.items() if t!='SPY'):
         st.warning('一部ETFにSPYより新しい足があります。SPYの最終日までに限定して比較しています。')
+    notice=us_volume_notice(day,prices.index)
+    if notice: st.warning(notice)
     ok=table['RS変化'].notna(); count=int(ok.sum())
+    table['RS勢い判定']=table['RS勢い変化'].map(rs_momentum_label)
+    table['CMF判定']=table.CMF20.map(cmf_label)
     if count<11: st.warning(f'比較可能 {count}/11業種。欠損があるため全11業種の順位は確定しません。以下は比較可能銘柄のみの暫定順です。')
     if errors:
         with st.expander('取得できなかった銘柄'): st.write(errors)
@@ -345,6 +497,7 @@ def sector_dashboard(anchor, now):
     st.write('**上昇・相対強度・買い圧力が一致：** '+names(pressure))
     if len(neutral): st.caption('強さはあるがCMFの買い圧力優勢は未確認：'+names(neutral))
     st.caption('CMF20が+0.05超は買い圧力、−0.05未満は売り圧力、間は中立。独自の参考基準で、資金流入額や購入条件ではありません。')
+    st.caption('買い・売り圧力は±0.05を境に、±0.20以上の絶対値は強い圧力と分類します。')
     sector_phase_display(table,metrics)
     st.subheader('③ 強さのランキング｜棒グラフ')
     sector_bars(table,market_return,period)
@@ -354,16 +507,27 @@ def sector_dashboard(anchor, now):
         view[c]=view[c].map(lambda x:f'{x:+.2f}%' if pd.notna(x) else '不足')
     view['RS勢い変化']=table['RS勢い変化'].map(lambda x:f'{x:+.2f}pt' if pd.notna(x) else '不足')
     view['CMF20']=view.CMF20.map(lambda x:f'{x:+.3f}' if pd.notna(x) else '不足')
-    st.dataframe(view[['順位','業種','局面','状態','株価変化','RS変化','RS勢い変化','RS平均乖離','CMF20','5日RS','20日RS','60日RS','データ最終日']],use_container_width=True)
-    st.caption('RS勢い変化＝選択期間のRS変化率と5営業日前の同じRS変化率との差（ポイント）。プラスなら相対的な勢いが改善。')
+    st.dataframe(view[['順位','業種','局面','状態','株価変化','RS変化','RS勢い変化','RS勢い判定','RS平均乖離','CMF20','CMF判定','5日RS','20日RS','60日RS','データ最終日']],use_container_width=True)
+    st.caption('RS勢い変化＝選択期間のRS変化率と5営業日前の同じRS変化率との差（ポイント）。±1pt未満は横ばい、±1pt以上は変化、±3pt以上は大きな変化。')
     st.subheader('④ セクターの順位の移り変わり｜色帯')
     sector_heatmap(ranks,table)
     st.markdown('🔴 上位に近い　／　灰色＝中位（6位）　／　🟢 下位に近い')
     st.caption('左が過去、右が直近。直近30営業日について、選択期間のRS変化率を毎日順位付け。薄い空白色は全11業種の比較ができない日です。赤は資金流入そのものではありません。')
-    improving=table[ok & (table['RS勢い変化']>0)].sort_values('RS勢い変化',ascending=False)
-    worsening=table[ok & (table['RS勢い変化']<0)].sort_values('RS勢い変化')
+    improving=table[ok & (table['RS勢い変化']>=1)].sort_values('RS勢い変化',ascending=False)
+    worsening=table[ok & (table['RS勢い変化']<=-1)].sort_values('RS勢い変化')
     st.write('**相対的な勢いが改善：** '+names(improving))
     st.write('**相対的な勢いが悪化：** '+names(worsening))
+    flat=table[ok & (table['RS勢い変化'].abs()<1)]
+    st.write('**相対的な勢いがほぼ横ばい：** '+names(flat))
+    st.markdown('**回復・改善のランキング（現在の強さとは別）**')
+    recovery=table.loc[ok & table['RS勢い変化'].notna(),['業種','RS勢い変化','RS勢い判定','RS変化','株価変化','局面']].sort_values('RS勢い変化',ascending=False)
+    sector_recovery_bars(recovery)
+    st.caption('赤＝改善、緑＝悪化、灰色＝ほぼ横ばい。中央の灰色帯は−1pt超〜+1pt未満。')
+    recovery_view=recovery.copy()
+    for col,unit in [('RS勢い変化','pt'),('RS変化','%'),('株価変化','%')]:
+        recovery_view[col]=recovery_view[col].map(lambda v:f'{v:+.2f}{unit}')
+    st.dataframe(recovery_view,use_container_width=True)
+    st.caption('選択期間のRS騰落率の5日前との差で並べています。上昇率や将来の上昇確率の順位ではありません。')
     st.subheader('⑤ 市場とセクターの値動きを比較')
     defaults=list(table[ok].head(3).index)
     selected=st.multiselect('表示するセクター',list(SECTORS),default=defaults,key='sector_graph_symbols')
@@ -384,6 +548,7 @@ def sector_dashboard(anchor, now):
             focus=st.selectbox('RSラインと20日移動平均線を見るセクター',chosen,key='sector_focus')
             st.line_chart(pd.DataFrame({'RS（対SPY）':scaled[focus],'RS20日平均':ma[focus],'基準100':100.0}).loc[plot.index])
             st.caption('RSが上向き＝SPYより強くなる方向。100は表示開始時の相対強度であり、移動平均との比較は過去20営業日を使用。')
+    macro_lines=macro_display(day,prices,ret) if st.checkbox('市場環境も取得・表示する',value=True,key='sector_macro') else ['市場環境：表示オフ']
     st.subheader('⑥ 初心者向けまとめ・相談')
     if count<11 or not np.isfinite(market_return):
         st.warning('一部データ不足。市場全体のセクター選好についての結論は保留してください。')
@@ -394,11 +559,11 @@ def sector_dashboard(anchor, now):
     st.write('**回復を観察する候補：** '+names(table[table['局面'].isin(['初期回復型','一時反発型'])]))
     st.write('選択期間で株価上昇・RSプラスの候補：'+names(pos)+'。既存の売買計画画面でステージ・押し目・反発・損失額を別途確認してください。')
     st.caption('この比較はセリングクライマックスや底打ちを判定しません。個別株の売買条件・保有判定は変更しません。')
-    lines=[f'【米国11セクター比較・相談】 選択日 {anchor}／SPY最終日 {day}／{period}営業日／比較可能 {count}/11',f'SPY {market_return:+.2f}%' if np.isfinite(market_return) else 'SPY不足','株価上昇かつ市場より強い：'+names(pos),'市場より強いが株価上昇なし：'+names(defensive),'市場より弱い：'+names(weak),'買い圧力も一致：'+names(pressure), 'RS勢い改善：'+names(improving),'RS勢い悪化：'+names(worsening)]
+    lines=[f'【米国11セクター比較・相談】 選択日 {anchor}／SPY最終日 {day}／{period}営業日／比較可能 {count}/11',f'SPY {market_return:+.2f}%' if np.isfinite(market_return) else 'SPY不足','株価上昇かつ市場より強い：'+names(pos),'市場より強いが株価上昇なし：'+names(defensive),'市場より弱い：'+names(weak),'買い圧力も一致：'+names(pressure), 'RS勢い改善：'+names(improving),'RS勢い悪化：'+names(worsening),'RS勢いほぼ横ばい：'+names(flat),notice,*macro_lines]
     for t,row in table.iterrows():
-        lines.append(f'{t} {row["業種"]}｜株価 {row["株価変化"]:+.2f}%｜RS {row["RS変化"]:+.2f}%｜5日前比 {row["RS勢い変化"]:+.2f}pt｜CMF {row.CMF20:+.3f}｜{row["状態"]}｜データ日 {row["データ最終日"]}'.replace('nan','不足'))
+        lines.append(f'{t} {row["業種"]}｜株価 {row["株価変化"]:+.2f}%｜RS {row["RS変化"]:+.2f}%｜5日前比 {row["RS勢い変化"]:+.2f}pt（{row["RS勢い判定"]}）｜CMF {row.CMF20:+.3f}（{row["CMF判定"]}）｜{row["状態"]}｜データ日 {row["データ最終日"]}'.replace('nan','不足'))
         v=metrics[t]
-        lines.append(f'  局面：{row["局面"]}｜理由：{row["局面理由"]}｜次：{row["次の条件"]}｜確定週 {v["week"]}｜終値 {v["close"]:.2f}｜20/50/200日線 {v["ma20"]:.2f}/{v["ma50"]:.2f}/{v["ma200"]:.2f}｜30週線 {v["wma"]:.2f}｜前週比 {v["w1"]:+.2f}%｜4週前比 {v["w4"]:+.2f}%｜5日株価 {v["ret5"]:+.2f}%｜20日株価 {v["ret20"]:+.2f}%｜20日RS {v["rs20"]:+.2f}%｜RS平均乖離 {v["gap"]:+.2f}%｜RS勢い {v["delta"]:+.2f}pt｜長期RS {v["longrs"]:+.2f}%｜CMF5日前差 {v["cmf_delta"]:+.3f}'.replace('nan','不足'))
+        lines.append(f'  局面：{row["局面"]}｜理由：{row["局面理由"]}｜次：{row["次の条件"]}｜確定週 {v["week"]}｜終値 {v["close"]:.2f}｜20/50/200日線 {v["ma20"]:.2f}/{v["ma50"]:.2f}/{v["ma200"]:.2f}｜30週線 {v["wma"]:.2f}｜直近4確定週が30週線超 {"成立" if v["above4"]==1 else "未成立" if v["above4"]==0 else "不足"}｜前週比 {v["w1"]:+.2f}%｜4週前比 {v["w4"]:+.2f}%｜5日株価 {v["ret5"]:+.2f}%｜20日株価 {v["ret20"]:+.2f}%｜20日RS {v["rs20"]:+.2f}%｜RS平均乖離 {v["gap"]:+.2f}%｜RS勢い {v["delta"]:+.2f}pt｜長期RS {v["longrs"]:+.2f}%｜CMF5日前差 {v["cmf_delta"]:+.3f}'.replace('nan','不足'))
     st.code('\n'.join(lines+['相談：市場の強弱とセクターの変化を解説してください。']),language=None)
 
 
@@ -1051,6 +1216,8 @@ cmf_daily = cmf20(d)
 cmf_current = float(cmf_daily.iloc[-1]) if len(cmf_daily) and pd.notna(cmf_daily.iloc[-1]) else np.nan
 cmf_text = f"{cmf_current:+.2f}" if pd.notna(cmf_current) else "未取得"
 st.write(f"出来高：過去20日平均比 {volume_ratio}　｜　CMF20：{cmf_text}")
+volume_notice=us_volume_notice(day,d.index) if us else ""
+if volume_notice: st.warning(volume_notice)
 fx=1.
 if us:
     manual=st.sidebar.number_input("ドル円手入力（0＝自動取得）",0.,10000.,0.)
@@ -1196,6 +1363,7 @@ report_lines = [
     f"想定買値：{entry:g}｜撤退候補：{stop:g}｜目標：{display_number(target)}（{currency}）",
     f"メモ：{note or '未記入'}",
 ]
+if volume_notice: report_lines.append(volume_notice)
 if rs_summary:
     report_lines.append(rs_summary)
     report_lines.extend(relative_lines)
