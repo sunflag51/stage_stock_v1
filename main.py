@@ -9,10 +9,10 @@ import streamlit as st
 from engine import indicators,evaluate,size
 
 st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layout="wide")
-page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較","第2ステージ限定・5年検証"],key="integrated_page")
+page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較","第2ステージ限定・5年検証","厳選エントリー・判断ミス検証"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第13版：上昇確認・高値追い防止・決算前の手仕舞い")
+    st.caption("統合第14版：上昇確認・高値追い防止・決算前手仕舞い・判断ミス検証")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -1539,7 +1539,7 @@ def combined_validation_display(data,prices,rs,ret,rel,episodes,start,fee):
 
 def sector_dashboard(anchor, now):
     st.title('米国11セクター｜強弱・資金の動き')
-    st.caption('統合第13版｜上昇確認を最優先。従来の市場比較・研究は保持')
+    st.caption('統合第14版｜上昇確認を最優先。従来の市場比較・研究は保持')
     st.caption('SPYを米国大型株市場の基準として、配当調整済み日足を比較します。実際のETF資金流入額ではありません。')
     through=min(anchor,confirmed_through(now,'SPY'))
     period=st.radio('比較期間（営業日）',[5,20,60],index=1,horizontal=True,key='sector_period')
@@ -1997,8 +1997,343 @@ def confirmation_personal(d,day,us,symbol,now):
     return checks,lines,deadline,remaining,a,sec
 
 
+def entry13_setups(d, us=False, research=False):
+    """Strict price setups using only rows available at the signal close."""
+    names=('押し目','好条件の上抜け')
+    def empty(reason, status='判定保留'):
+        return dict(status=status, reason=reason, level=None, floor=None, cap=None, stop=None, resistance=None, detail='')
+    out={n:empty('有効な日足125本が必要です。') for n in names}
+    raw={n:None for n in names}
+    def finish(): return (raw,out) if research else out
+    if len(d)<125: return finish()
+    q=d.tail(125).copy()
+    if not stage2_price_valid(q).all():
+        out={n:empty('直近125本のOHLCに欠損・異常があります。') for n in names}; return finish()
+    c=q.Close; high=q.High; low=q.Low; o=q.Open; last=float(c.iloc[-1]); prev=float(high.iloc[-2]);
+    ma20=c.rolling(20).mean(); ma50=c.rolling(50).mean()
+    tr=pd.concat([high-low,(high-c.shift()).abs(),(low-c.shift()).abs()],axis=1).max(axis=1)
+    atr=float(tr.iloc[-15:-1].mean())
+    bullish=bool(last>o.iloc[-1] and last>prev and high.iloc[-1]>low.iloc[-1] and (last-low.iloc[-1])/(high.iloc[-1]-low.iloc[-1])>=.6)
+    def result(level, floor, cap, stop, resistance, detail, signal, why):
+        if resistance is not None:
+            # Require 1.5R of room to the known prior high; cap adjusted accordingly.
+            cap=min(cap,(resistance+1.5*stop)/2.5)
+        cap=min(cap,stop/.95)  # maximum initial loss width 5%, before gaps/costs
+        status='購入候補' if signal and floor<=last<=cap and stop<floor else '監視'
+        if signal and (last>cap or cap<floor or stop>=floor):
+            status='見送り'; why+='／高値追い・損失幅・上値余地のいずれかが上限外。'
+        elif signal and last<floor: why+='／反発水準未回復。'
+        return dict(status=status,reason=why,level=float(level),floor=float(floor),cap=float(cap),stop=float(stop),resistance=resistance,detail=detail,raw_signal=bool(signal and last>=floor))
+    # Pullback: touch within 1% of an upward MA, close above it, then rebound within 3 bars.
+    options=[]
+    for label,m in [('20日線',ma20),('50日線',ma50)]:
+        level=float(m.iloc[-1]);
+        if not level>m.iloc[-6]: continue
+        for j in range(len(q)-3,len(q)):
+            base=float(m.iloc[j]);
+            if not base>m.iloc[j-5] or not .99*base<=low.iloc[j]<=1.01*base or not (c.iloc[j:]>=m.iloc[j:]).all(): continue
+            stop=float(low.iloc[j:].min())*.998
+            resistance=float(high.iloc[j-20:j].max())
+            floor=max(level,prev); cap=min(level*1.02,prev*1.01,level+atr)
+            options.append(result(level,floor,cap,stop,resistance,f'{label}・接近日 {q.index[j].date()}／直近20本の接近前高値 {resistance:.2f}',bullish,'支持線接近後、陽線・前日高値超・日中上側40%で引ける確認。' if bullish else '支持線に接近済み。陽線・前日高値超・日中上側40%の反発待ち。'))
+    if options:
+        candidates=[x for x in options if x['raw_signal']]
+        if candidates: raw[names[0]]=min(candidates,key=lambda x:abs(last-x['level']))
+        rank={'購入候補':0,'監視':1,'見送り':2}; out[names[0]]=min(options,key=lambda x:(rank[x['status']],abs(last-x['level'])))
+    else:
+        levels=[f'{n} {m.iloc[-1]:.2f}' for n,m in [('20日線',ma20),('50日線',ma50)] if m.iloc[-1]>m.iloc[-6]]
+        out[names[0]]=empty('上向き支持線への接近待ち。'+('／'.join(levels) or '上向き支持線なし')+'（安値±1%以内）','待ち')
+    # Breakout: tight 10-day base, prior 20-day high; normal-session volume required on breakout.
+    # Retest at most five sessions later: no intervening close below pivot.
+    breaks=[]; missing_volume=False
+    for j in range(len(q)-6,len(q)):
+        pivot=float(high.iloc[j-20:j].max()); base_low=float(low.iloc[j-10:j].min()); width=float(high.iloc[j-10:j].max()/base_low-1)
+        if width>.08 or c.iloc[j]<=pivot or c.iloc[j]<=o.iloc[j] or high.iloc[j]<=low.iloc[j] or (c.iloc[j]-low.iloc[j])/(high.iloc[j]-low.iloc[j])<.7: continue
+        if us and us_short_session(q.index[j]): continue
+        hist=q.iloc[:j]; hist=hist.loc[[not us_short_session(x) for x in hist.index]] if us else hist
+        vv=hist.Volume.tail(20); vol=q.Volume.iloc[j]
+        if len(vv)!=20 or not np.isfinite(vv).all() or not (vv>0).all() or not np.isfinite(vol) or vol<=0:
+            missing_volume=True; continue
+        vr=float(vol/vv.mean())
+        if vr<1.5: continue
+        if not (c.iloc[j:]>=pivot).all(): continue
+        retest=j<len(q)-1 and .99*pivot<=low.iloc[-1]<=1.01*pivot
+        signal=(j==len(q)-1) or (retest and bullish)
+        # A close above pivot is not a permission to chase: require within 1% and <=1 ATR.
+        stop=(float(min(low.iloc[-1],pivot)) if retest else float(min(low.iloc[j],pivot)))*.998
+        floor=max(pivot,prev) if retest else pivot
+        cap=min(pivot*1.01,pivot+atr)
+        older=high.iloc[:j-20]; higher=older[older>max(pivot,last)]
+        resistance=float(higher.min()) if len(higher) else None
+        detail=f'上抜け日 {q.index[j].date()}／上抜け水準 {pivot:.2f}／10日値幅 {width*100:.2f}%／出来高 {vr:.2f}倍／'+('上抜け後の再接近' if retest else '上抜け当日' if j==len(q)-1 else '再接近待ち')
+        breaks.append(result(pivot,floor,cap,stop,resistance,detail,signal,'狭いもみ合い・20日高値突破・出来高確認。'+('上抜け当日または再接近から反発。' if signal else '上抜け水準への再接近・反発を待つ。')))
+    if breaks:
+        candidates=[x for x in breaks if x['raw_signal']]
+        if candidates: raw[names[1]]=min(candidates,key=lambda x:abs(last-x['level']))
+        rank={'購入候補':0,'監視':1,'見送り':2}; out[names[1]]=min(breaks,key=lambda x:(rank[x['status']],abs(last-x['level'])))
+    else: out[names[1]]=empty('狭いもみ合い（10日幅8%以内）・直前20日高値超・陽線・出来高1.5倍を待つ。短縮取引日は新規上抜け判定外。','判定保留' if missing_volume else '待ち')
+    return finish()
+
+
+def entry13_assess(setup, entry, stop, cap, qty, unit, fx, trend_floor):
+    if setup['status']!='購入候補': return setup['status'],setup['reason']
+    if trend_floor is None: return '判定保留','週足・日足の必要価格が不足。'
+    floor=max(setup['floor'],trend_floor)
+    limit=min(setup['cap'],cap,stop/.95)
+    if setup['resistance'] is not None: limit=min(limit,(setup['resistance']+1.5*stop)/2.5)
+    if not (entry>trend_floor and floor<=entry<=limit and stop<=setup['stop']+1e-9 and stop<entry):
+        return '見送り',f'想定買値は {floor:.4f}〜{limit:.4f} の範囲・雲等より上、撤退価格は {setup["stop"]:.4f} 以下が必要。高値追い・狭すぎるStop・損失幅超過を禁止。'
+    if fx is None or not np.isfinite(fx) or fx<=0: return '判定保留','為替不足。'
+    if qty<unit: return '見送り','許容損失・資金に対して最低売買単位に届きません。'
+    return '購入条件成立',setup['reason']+f'／想定買値 {entry:.4f} は自動上限 {limit:.4f} 以内。翌営業日の始値と条件を再確認。'
+
+
+
+# ---------- 第14版：厳選エントリー・判断ミス削減の検証 ----------
+AUDIT14_RULES = {
+    'A 日足だけ（比較専用）': (),
+    'B 第2ステージ': ('stage',),
+    'C 市場・業種・上昇確認': ('stage','context'),
+    'D 日足・週足の雲追加': ('stage','context','cloud'),
+    'E 高値追い防止追加': ('stage','context','cloud','guard'),
+    'F E＋構造的Stop': ('stage','context','cloud','guard'),
+    'G F＋決算前手仕舞い': ('stage','context','cloud','guard','earn'),
+}
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def audit14_download(ticker, day, years):
+    import yfinance as yf
+    args=dict(start=day-timedelta(days=years*366+820),end=day+timedelta(days=1),interval='1d',auto_adjust=True,timeout=20)
+    try:
+        return clean_quotes(yf.download(ticker,**args,progress=False,threads=False),ticker)
+    except Exception:
+        return clean_quotes(yf.Ticker(ticker).history(**args,raise_errors=True),ticker)
+
+
+def audit14_features(q, bench=None):
+    # All series are aligned to the SPY session index. Friday labels only after Friday.
+    q=q.where(stage2_price_valid(q),axis=0); p=q.Close; idx=p.index
+    stage=stage2_series(p); ma=p.rolling(50).mean(); ret=p/p.shift(20)-1; cm=sector_cmf(q)
+    dc=confirmation_cloud(q); w=confirmation_week(q); wc=confirmation_cloud(w).reindex(idx,method='ffill')
+    def flag(test,*vals):
+        return test.astype(float).where(pd.concat(vals,axis=1).apply(np.isfinite).all(axis=1))
+    z=pd.DataFrame(index=idx)
+    z['stage']=flag(stage.stage.eq(True)&p.gt(stage.ma),stage.stage.astype(float),p,stage.ma)
+    z['trend']=flag(p.gt(ma)&ma.gt(ma.shift(5))&ret.gt(0)&cm.ge(-.05),p,ma,ma.shift(5),ret,cm)
+    z['daycloud']=flag(p.gt(dc['雲上限']),p,dc['雲上限'],dc['雲下限'])
+    z['weekcloud']=flag(wc['終値'].gt(wc['雲上限'])&p.gt(wc['雲上限']),p,wc['終値'],wc['雲上限'],wc['雲下限'])
+    z['ma30']=stage.ma; z['floor']=pd.concat([stage.ma,ma,dc['雲上限'],wc['雲上限']],axis=1).max(axis=1,skipna=False)
+    if bench is not None:
+        ratio=p/bench.where(bench>0); rs=(ratio/ratio.shift(20)-1).where(ratio.rolling(21).count().eq(21))
+        z['rs']=flag(rs.gt(0),rs)
+    return z
+
+
+def audit14_and(*values):
+    # Unknown is distinct from known rejection, even when another condition fails.
+    return np.nan if any(pd.isna(x) for x in values) else bool(all(values))
+
+
+def audit14_calendar(frame):
+    if not {'known_date','earnings_date'}.issubset(frame.columns):
+        raise ValueError('CSVには known_date,earnings_date が必要です。')
+    x=frame[['known_date','earnings_date']].copy()
+    for c in x:
+        if not x[c].astype(str).str.fullmatch(r'\d{4}-\d{2}-\d{2}').all(): raise ValueError('日付はYYYY-MM-DD形式です。')
+        x[c]=pd.to_datetime(x[c],format='%Y-%m-%d',errors='raise')
+    if x.empty or x.known_date.duplicated().any() or (x.earnings_date<x.known_date).any():
+        raise ValueError('空欄・公表日重複・公表日より前の決算日は使用できません。')
+    return x.sort_values('known_date').set_index('known_date').earnings_date
+
+
+def audit14_deadlines(idx, calendar, before=3):
+    if calendar is None: return pd.Series(pd.NaT,index=idx,dtype='datetime64[ns]')
+    e=calendar.reindex(idx,method='ffill'); e=e.where(e>=pd.Series(idx,index=idx))
+    # Same rule as live: calendar days, weekend adjusted. Actual holidays handled by exit session.
+    return e.map(lambda v: pd.Timestamp(confirmation_deadline(v.date(),v.date(),before,1)[0]) if pd.notna(v) else pd.NaT)
+
+
+def audit14_events(q,b,sec,start,fee,calendar=None,before=3,minimum=7):
+    idx=q.index; f=audit14_features(q); sf=audit14_features(sec,b.Close)
+    m=b.Close; m50=m.rolling(50).mean(); m200=m.rolling(200).mean(); mr=m/m.shift(20)-1
+    market=(m.gt(m50)&m.gt(m200)&mr.gt(0)).where(pd.concat([m,m50,m200,mr],axis=1).notna().all(axis=1))
+    deadlines=audit14_deadlines(idx,calendar,before); c=fee/10000.; rows=[]
+    for i in range(max(124,int(idx.searchsorted(start))),len(idx)-1):
+        # Next open is used only to model execution, never to construct the signal.
+        raw,guarded=entry13_setups(q.iloc[i-124:i+1],True,research=True)
+        a=f.iloc[i]; s=sf.iloc[i]; day=idx[i]; op=float(q.Open.iloc[i+1]); close=float(q.Close.iloc[i]); deadline=deadlines.iloc[i]
+        stage=audit14_and(a.stage,op>a.ma30 if np.isfinite(a.ma30) else np.nan)
+        context=audit14_and(market.iloc[i],a.trend,s.stage,s.trend,s.rs,s.daycloud,s.weekcloud)
+        cloud=audit14_and(a.daycloud,a.weekcloud)
+        earn=np.nan if pd.isna(deadline) else bool((deadline-day).days>=minimum and (deadline-idx[i+1]).days>=minimum)
+        for method,r in raw.items():
+            if r is None: continue
+            z=guarded[method]; floor=a.floor
+            guard=np.nan if not np.isfinite(floor) else bool(z['status']=='購入候補' and z['floor']<=op<=z['cap'] and op>floor and z['stop']<op)
+            # Context-independent chase check for diagnosis (not an entry rule).
+            chase=bool(close>r['cap'] or op>r['cap'])
+            record={'判定日':day,'買付日':idx[i+1],'位置':i,'手法':method,'買付価格':op,'stage':stage,'context':context,'cloud':cloud,'guard':guard,'earn':earn,'日足雲':a.daycloud,'週足雲':a.weekcloud,'市場':market.iloc[i],'業種':audit14_and(s.stage,s.trend,s.rs,s.daycloud,s.weekcloud),'個別株上昇':a.trend,'上限超過':chase,'買値上限':z['cap'],'Stop':z['stop'],'期限':deadline,'終値':close}
+            for h in (5,10,20):
+                if i+h>=len(idx):
+                    record.update({f'{h}日損益':np.nan,f'{h}日逆行':np.nan,f'{h}日SPY':np.nan}); continue
+                path=q.iloc[i+1:i+h+1]; bp=b.iloc[i+1:i+h+1]
+                record.update({f'{h}日損益':100*(path.Close.iloc[-1]/op*(1-c)/(1+c)-1),f'{h}日逆行':100*min(0.,path.Low.min()/op-1),f'{h}日SPY':100*(bp.Close.iloc[-1]/bp.Open.iloc[0]*(1-c)/(1+c)-1)})
+            rows.append(record)
+    columns=['判定日','買付日','位置','手法','買付価格','stage','context','cloud','guard','earn','日足雲','週足雲','市場','業種','個別株上昇','上限超過','買値上限','Stop','期限','終値']+[f'{h}日{k}' for h in (5,10,20) for k in ('損益','逆行','SPY')]
+    return pd.DataFrame(rows,columns=columns),f,deadlines
+
+
+def audit14_mask(events,axes):
+    return events[list(axes)].eq(True).all(axis=1) if axes else pd.Series(True,index=events.index)
+
+
+def audit14_summary(events,h,threshold):
+    # Same observation dates and raw patterns at every successive filter; unknown separate.
+    eligible=events.dropna(subset=[f'{h}日損益',f'{h}日逆行','5日逆行']); out=[]
+    for name,axes in list(AUDIT14_RULES.items())[:5]+([('G 決算入口（出口は別表）',AUDIT14_RULES[list(AUDIT14_RULES)[-1]])] if eligible.earn.notna().any() else []):
+        # For incremental effect compare each filter with its parent, not unrelated market dates.
+        prev=axes[:-1]; parent=eligible.loc[audit14_mask(eligible,prev)] if axes else eligible
+        accepted=parent.loc[audit14_mask(parent,axes)]
+        rejected=parent.loc[parent[axes[-1]].eq(False)] if axes else parent.iloc[:0]
+        unknown=int(parent[axes[-1]].isna().sum()) if axes else 0
+        for label,x in [('通過',accepted),('見送り',rejected)]:
+            if not axes and label=='見送り': continue
+            r=x[f'{h}日損益']; mae=x[f'{h}日逆行']; fail=x['5日逆行'].le(-threshold)
+            out.append({'方式':name,'区分':label,'件数':len(x),'日数':x['判定日'].nunique(),'今回の条件不明':unknown if label=='通過' else 0,'平均損益%':r.mean(),'利益割合%':100*r.gt(0).mean(),'5日内逆行率%':100*fail.mean(),'平均最大逆行%':mae.mean(),'最悪逆行%':mae.min(),'SPY差pt':(r-x[f'{h}日SPY']).mean(),'損失だった件数':int(r.lt(0).sum()),'利益だった件数':int(r.gt(0).sum()),'損益0件数':int(r.eq(0).sum())})
+    return pd.DataFrame(out)
+
+
+def audit14_portfolio(q,events,features,deadlines,start,h,fee,initial,name,minimum=7):
+    # One selected stock, one position, fractional shares, no leverage, no forced allocation.
+    idx=q.index; cost=fee/10000.; cash=float(initial); held=None; trades=[]; eq=[]; exp=[]; skips=0
+    axes=AUDIT14_RULES[name]; stop_enabled=name.startswith(('F ','G ')); earn_enabled=name.startswith('G ')
+    selected=events.loc[audit14_mask(events,axes)]
+    by={int(i):g.iloc[0] for i,g in selected.groupby('位置',sort=False)} # pullback first; one trade/day
+    first=int(idx.searchsorted(start))
+    def sell(i,p,why):
+        nonlocal held,cash
+        z=held; cash=z['qty']*p*(1-cost); trades.append({'手法':z['method'],'買付日':idx[z['i']],'決済日':idx[i],'買付価格':z['entry'],'決済価格':p,'損益額':cash-z['paid'],'損益率':100*(cash/z['paid']-1),'保有営業日':i-z['i']+1,'理由':why,'保有中最大逆行%':100*min(0,z['min']/z['entry']-1),'予定期限':z['deadline']}); held=None
+    for i in range(first,len(idx)):
+        j=i-1; op=float(q.Open.iloc[i]); lo=float(q.Low.iloc[i]); cl=float(q.Close.iloc[i]); dd=deadlines.iloc[j]
+        # A known deadline must not be crossed; use the last observed trading session at/before it.
+        # Only the session calendar is consulted, not future prices. Unknown schedule while holding => exit.
+        due=earn_enabled and (pd.isna(dd) or idx[i]>=dd or (i+1<len(idx) and idx[i+1]>dd))
+        if held:
+            if earn_enabled: held['deadline']=dd if pd.notna(dd) else held['deadline']
+            if stop_enabled and op<=held['stop']:
+                held['min']=min(held['min'],op); sell(i,op,'窓開けStop')
+            elif due:
+                held['min']=min(held['min'],op); sell(i,op,'決算予定不明・撤退' if pd.isna(dd) else '決算期限超過・撤退' if idx[i]>dd else '決算前手仕舞い')
+            elif 'stage' in axes and not features.stage.iloc[j]==1:
+                held['min']=min(held['min'],op); sell(i,op,'第2条件終了・翌始値')
+        if j in by:
+            if held is not None or due or i==len(idx)-1: skips+=1
+            else:
+                z=by[j]; stop=float(z.Stop) if stop_enabled else np.nan
+                if stop_enabled and not (np.isfinite(stop) and 0<stop<op): skips+=1
+                else:
+                    held={'i':i,'qty':cash/(op*(1+cost)),'paid':cash,'entry':op,'min':op,'stop':stop,'method':z.手法,'deadline':dd if earn_enabled else pd.NaT}; cash=0.
+        if held:
+            if stop_enabled and lo<=held['stop']:
+                held['min']=min(held['min'],held['stop']); sell(i,held['stop'],'日中Stop')
+            else:
+                held['min']=min(held['min'],lo)
+                if i-held['i']+1>=h or i==len(idx)-1: sell(i,cl,'保有期限' if i-held['i']+1>=h else '期末評価')
+        value=cash+(held['qty']*cl if held else 0.); eq.append((idx[i],value)); exp.append((idx[i],100. if held else 0.))
+    equity=pd.Series(dict(eq)); tr=pd.DataFrame(trades); exposure=pd.Series(dict(exp)); stats=stage2_stats(equity,tr,exposure,initial)
+    stats.update({'方式':name,'Stop回数':int(tr.理由.str.contains('Stop').sum()) if len(tr) else 0,'決算前決済':int(tr.理由.eq('決算前手仕舞い').sum()) if len(tr) else 0,'期限超過撤退':int(tr.理由.eq('決算期限超過・撤退').sum()) if len(tr) else 0,'平均逆行%':tr['保有中最大逆行%'].mean() if len(tr) else np.nan,'保有等見送り':skips})
+    return stats,equity,tr
+
+
+def audit14_dashboard(anchor,now):
+    st.title('第14版｜厳選エントリー・判断ミス削減の5年検証')
+    st.caption('利益最大化ではなく、日足だけの判断・高値追い・早すぎる購入を減らす研究。実際の購入許可とは別画面です。')
+    st.write('同じ日足の反発・上抜け候補を基準に、条件を順に追加した場合の通過・見送りの事後成績を比較します。Aは意図的に第2ステージ外を含む比較専用であり、推奨売買ではありません。')
+    with st.form('audit14_settings'):
+        ticker=st.text_input('検証する米国個別株（1銘柄）','NVDA').strip().upper()
+        sector=st.selectbox('所属セクターETF',['未確認',*SECTORS],format_func=lambda t:t+' '+SECTORS[t] if t in SECTORS else t)
+        verified=st.checkbox('検証期間中の所属セクターを確認済み（変更があれば期間を分ける）')
+        years=st.selectbox('検証年数',[1,3,5],index=2)
+        h=st.selectbox('評価・最大保有営業日',[5,10,20],index=2)
+        threshold=st.number_input('騙しの参考：購入から5営業日以内の逆行幅（%）',1.,10.,3.,step=.5)
+        fee=st.number_input('片道コスト（bp）',0.,100.,10.,step=5.)
+        initial=st.number_input('初期資金（米ドル）',100.,10000000.,10000.,step=100.)
+        before=st.number_input('決算何暦日前までに手仕舞うか',1,30,3)
+        minimum=st.number_input('手仕舞い期限までの最低残り暦日',1,60,7)
+        st.caption('決算CSVは任意。公表済みの予定日の履歴だけを使用します。発表実績日を過去の予定日として入力しないでください。')
+        uploaded=st.file_uploader('決算予定の履歴CSV（known_date,earnings_date）',type=['csv'])
+        verified_earn=st.checkbox('CSVは当時公表された予定日と全変更履歴であり、この銘柄の資料で確認した')
+        run=st.form_submit_button('新しい5年間検証を実行')
+    st.download_button('決算予定CSVの空テンプレート',b'known_date,earnings_date\n','earnings_schedule_template.csv','text/csv')
+    if run:
+        st.session_state.pop('audit14_result',None)
+        if not ticker or ticker.endswith('.T') or ticker in SECTORS or ticker=='SPY' or sector not in SECTORS or not verified:
+            st.error('米国個別株のコードと、確認済み所属セクターを指定してください。'); return
+        if uploaded is not None and not verified_earn:
+            st.error('決算CSVの出典確認が必要です。決算を除く検証ならCSVを外してください。'); return
+        try: cal=audit14_calendar(pd.read_csv(uploaded,dtype=str)) if uploaded is not None else None
+        except Exception as exc: st.error('決算CSVの形式エラー：'+str(exc)); return
+        through=min(anchor,confirmed_through(now,ticker))
+        try:
+            with st.spinner('過去データ取得・第14版の条件を毎日再現しています'):
+                b=audit14_download('SPY',through,years); raw=audit14_download(ticker,through,years); sec0=audit14_download(sector,through,years)
+                idx=b.index; q=raw.reindex(idx); sec=sec0.reindex(idx); end=idx[-1]; start=end-pd.DateOffset(years=years); ix=idx[idx>=start]
+                if len(ix)<21 or idx[0]>start-pd.Timedelta(days=600): raise ValueError('5年等の検証期間・週足雲の準備期間が不足しています。')
+                if any(not stage2_price_valid(x).all() for x in (b,q,sec)): raise ValueError('準備期間を含むOHLC欠損・異常があります。欠損を埋めず、検証を保留します。')
+                events,features,deadlines=audit14_events(q,b,sec,start,fee,cal,before,minimum)
+                summary=audit14_summary(events,h,threshold); stats=[]; curves={}; trades=[]
+                for name in AUDIT14_RULES:
+                    if name.startswith('G ') and cal is None: continue
+                    a,e,t=audit14_portfolio(q,events,features,deadlines,start,h,fee,initial,name,minimum); stats.append(a); curves[name]=e
+                    if len(t): trades.append(t.assign(方式=name))
+                spy=b.loc[ix]; curves['SPY保有（参考）']=initial*spy.Close/spy.Open.iloc[0]/(1+fee/10000.)
+                curves['SPY保有（参考）'].iloc[-1]*=(1-fee/10000.)
+                st.session_state['audit14_result']=(anchor,ticker,sector,years,h,threshold,fee,initial,before,minimum,start,end,len(ix),events,summary,pd.DataFrame(stats),pd.DataFrame(curves),pd.concat(trades,ignore_index=True) if trades else pd.DataFrame(),cal is not None,int(deadlines.loc[ix].notna().sum()))
+        except Exception as exc: st.error('検証保留：'+str(exc)); return
+    saved=st.session_state.get('audit14_result')
+    if not saved or saved[0]!=anchor: st.info('設定を確認し、検証実行を押してください。'); return
+    _,ticker,sector,years,h,threshold,fee,initial,before,minimum,start,end,n,events,summary,stats,curves,trades,has_cal,coverage=saved
+    st.write(f'**実行済み設定：{ticker}／{sector}／{start.date()}〜{end.date()}／{n}営業日／{h}日保有／片道{fee:g}bp**')
+    st.caption('価格は配当調整済み。SPY取得日を営業日基準とし、祝日・全営業日を独立照合していません。表示する結果は保存済み設定です。変更後は再実行。')
+    if not has_cal: st.warning('決算前売却の過去検証は未実施（予定日履歴なし）。A〜Fは決算を含まない技術条件のみの研究です。')
+    else: st.warning(f'決算予定を確認できる日 {coverage}/{n}。Gは不明時に購入せず、保有中に不明なら撤退。実際の発表日との照合・変更の完全性は未確認。')
+    st.subheader('① 判断ミスを減らせたか：同じ日足候補の比較')
+    st.caption(f'騙しの参考＝翌始値から5営業日以内に{threshold:g}%以上逆行。正式な騙しの定義ではありません。各候補の仮想買付から固定{h}日後までをStopなしで測定。5日未満のデータは除外。候補重複があるため独立試行ではありません。条件不明は見送り成績に混ぜません。')
+    st.dataframe(summary.round(3),hide_index=True,use_container_width=True)
+    with st.expander('5・10・20営業日後の成績を比較'):
+        all_h=pd.concat([audit14_summary(events,k,threshold).assign(評価営業日=k) for k in (5,10,20)],ignore_index=True)
+        st.dataframe(all_h.round(3),hide_index=True,use_container_width=True)
+        st.caption('期間ごとに評価可能な候補数が異なります。5日内逆行率の判定期間は全表で5日です。')
+    st.write('「見送り」の損失件数は回避できた可能性のある損失、「利益件数」は見送った利益機会です。各段階は直前段階の通過候補のみを比較。利益割合の改善だけで有効性を断定しません。')
+    st.caption('Cは市場・個別株50日線/20日株価/CMF・所属セクターの第2/日週雲/50日線/20日株価/RS/CMFを確認。Dは個別株の日週雲を追加。Eは第13版の候補・翌始値の買値範囲と雲等の下限を確認。旧週足監視の個別設定、手入力注文価格・株数・円換算は再現せず、統一条件で比較します。')
+    st.subheader('② 日足と週足の矛盾・高値追いの観察')
+    contradiction=events['日足雲'].eq(True)&events['週足雲'].eq(False); chase=events['上限超過'].eq(True)
+    st.write(f'日足候補 {len(events)}件（{events["判定日"].nunique()}日）／日足雲上・週足雲未成立 {int(contradiction.sum())}件／自動上限超過 {int(chase.sum())}件')
+    detail=[]
+    for label,mask in [('日足雲上・週足雲条件未成立',contradiction),('自動上限超過',chase)]:
+        r=events.loc[mask,f'{h}日損益'].dropna(); detail.append({'理由':label,'評価件数':len(r),'平均損益%':r.mean(),'損失件数':int(r.lt(0).sum()),'利益件数':int(r.gt(0).sum())})
+    st.dataframe(pd.DataFrame(detail).round(3),hide_index=True,use_container_width=True)
+    st.subheader('③ 資産推移・待機資金・損失管理')
+    st.caption('1銘柄・同時1ポジション・全現金投入・端株可。実際の資金リスク設定とは異なる統一比較。Aは日足だけ、B以降は第2条件終了で翌始値撤退。EとFで構造的Stopを比較。最大保有日数は全方式同じ。期末評価用決済。現金金利、税、為替、実約定・追加スリッページなし。稼働率は終値時点。')
+    st.dataframe(stats.round(3),hide_index=True,use_container_width=True)
+    st.line_chart(curves/initial*100)
+    st.caption('初期資金=100。SPY保有は参考線（第2限定ではない）。Stopは窓開け時に始値、日中に到達した場合はStop価格と仮定。実際はさらに不利になる場合があります。')
+    st.caption('翌始値が許容範囲内であればその価格で約定できる仮定です。実際の注文の約定保証はありません。第2条件終了は日足終値の30週線割れも含みます。Gは予定日不明・変更で手仕舞う場合があり、Fとの成績差は決算売却単独の因果効果ではありません。')
+    st.subheader('④ 取引明細・相談用レポート')
+    st.download_button('全日足候補と判定CSV',events.to_csv(index=False).encode('utf-8-sig'),'audit14_events.csv','text/csv')
+    st.download_button('全取引明細CSV',trades.to_csv(index=False).encode('utf-8-sig'),'audit14_trades.csv','text/csv')
+    st.download_button('日別資産推移CSV',curves.to_csv().encode('utf-8-sig'),'audit14_equity.csv','text/csv')
+    with st.expander('取引明細'): st.dataframe(trades,hide_index=True,use_container_width=True)
+    lines=[f'【第14版・判断ミス削減検証】{ticker}／{sector}／{start.date()}〜{end.date()}／{n}営業日／最大{h}日保有／初期{initial:g}USD／片道{fee:g}bp／騙し参考5日内−{threshold:g}%逆行',f'決算履歴 {"入力あり・完全性未確認" if has_cal else "なし・未検証"}／予定日確認{coverage}/{n}日／期限{before}暦日前・最低{minimum}日',f'日足候補 {len(events)}件／日足週足矛盾 {int(contradiction.sum())}件／上限超過 {int(chase.sum())}件','【同じ候補の段階別比較】',summary.round(3).to_string(index=False),'【資産比較】',stats.round(3).to_string(index=False),f'SPY参考資産損益 {100*(curves.iloc[-1]["SPY保有（参考）"]/initial-1):+.3f}%','研究用。単一銘柄・所属業種固定・条件選定の偏り・候補重複あり。決算予定の完全性と実約定未確認。旧第11版と別の検証。','相談：騙し回避・週足確認・高値追い防止・待機資金・決算前手仕舞いの効果を確認してください。']
+    st.code('\n'.join(lines),language=None)
+
+
+if page=="厳選エントリー・判断ミス検証":
+    audit14_dashboard(anchor,now)
+    st.stop()
+
 if page=="第2ステージ限定・5年検証":
-    st.warning("第11版の旧ルール検証です。第12・13版の雲・所属セクター・決算前手仕舞い・新エントリーは未検証です。")
+    st.warning("第11版の旧ルール検証です。第12・13版の条件は別画面「厳選エントリー・判断ミス検証」で研究できます（決算履歴は任意・不足時は未検証）。")
     stage2_dashboard(anchor,now)
     st.stop()
 
@@ -2671,91 +3006,6 @@ if us:
     if fx: st.caption(f"換算 1ドル＝{fx:.2f}円")
     else: st.warning("ドル円を取得できません。株数を計算するには手入力してください。")
 confirmation_checks,confirmation_report,earn_deadline,earn_remaining,personal_trend,selected_sector_trend=confirmation_personal(d,day,us,symbol,now)
-
-def entry13_setups(d, us=False):
-    """Strict price setups using only rows available at the signal close."""
-    names=('押し目','好条件の上抜け')
-    def empty(reason, status='判定保留'):
-        return dict(status=status, reason=reason, level=None, floor=None, cap=None, stop=None, resistance=None, detail='')
-    out={n:empty('有効な日足125本が必要です。') for n in names}
-    if len(d)<125: return out
-    q=d.tail(125).copy()
-    if not stage2_price_valid(q).all():
-        return {n:empty('直近125本のOHLCに欠損・異常があります。') for n in names}
-    c=q.Close; high=q.High; low=q.Low; o=q.Open; last=float(c.iloc[-1]); prev=float(high.iloc[-2]);
-    ma20=c.rolling(20).mean(); ma50=c.rolling(50).mean()
-    tr=pd.concat([high-low,(high-c.shift()).abs(),(low-c.shift()).abs()],axis=1).max(axis=1)
-    atr=float(tr.iloc[-15:-1].mean())
-    bullish=bool(last>o.iloc[-1] and last>prev and high.iloc[-1]>low.iloc[-1] and (last-low.iloc[-1])/(high.iloc[-1]-low.iloc[-1])>=.6)
-    def result(level, floor, cap, stop, resistance, detail, signal, why):
-        if resistance is not None:
-            # Require 1.5R of room to the known prior high; cap adjusted accordingly.
-            cap=min(cap,(resistance+1.5*stop)/2.5)
-        cap=min(cap,stop/.95)  # maximum initial loss width 5%, before gaps/costs
-        status='購入候補' if signal and floor<=last<=cap and stop<floor else '監視'
-        if signal and (last>cap or cap<floor or stop>=floor):
-            status='見送り'; why+='／高値追い・損失幅・上値余地のいずれかが上限外。'
-        elif signal and last<floor: why+='／反発水準未回復。'
-        return dict(status=status,reason=why,level=float(level),floor=float(floor),cap=float(cap),stop=float(stop),resistance=resistance,detail=detail)
-    # Pullback: touch within 1% of an upward MA, close above it, then rebound within 3 bars.
-    options=[]
-    for label,m in [('20日線',ma20),('50日線',ma50)]:
-        level=float(m.iloc[-1]);
-        if not level>m.iloc[-6]: continue
-        for j in range(len(q)-3,len(q)):
-            base=float(m.iloc[j]);
-            if not base>m.iloc[j-5] or not .99*base<=low.iloc[j]<=1.01*base or not (c.iloc[j:]>=m.iloc[j:]).all(): continue
-            stop=float(low.iloc[j:].min())*.998
-            resistance=float(high.iloc[j-20:j].max())
-            floor=max(level,prev); cap=min(level*1.02,prev*1.01,level+atr)
-            options.append(result(level,floor,cap,stop,resistance,f'{label}・接近日 {q.index[j].date()}／直近20本の接近前高値 {resistance:.2f}',bullish,'支持線接近後、陽線・前日高値超・日中上側40%で引ける確認。' if bullish else '支持線に接近済み。陽線・前日高値超・日中上側40%の反発待ち。'))
-    if options:
-        rank={'購入候補':0,'監視':1,'見送り':2}; out[names[0]]=min(options,key=lambda x:(rank[x['status']],abs(last-x['level'])))
-    else:
-        levels=[f'{n} {m.iloc[-1]:.2f}' for n,m in [('20日線',ma20),('50日線',ma50)] if m.iloc[-1]>m.iloc[-6]]
-        out[names[0]]=empty('上向き支持線への接近待ち。'+('／'.join(levels) or '上向き支持線なし')+'（安値±1%以内）','待ち')
-    # Breakout: tight 10-day base, prior 20-day high; normal-session volume required on breakout.
-    # Retest at most five sessions later: no intervening close below pivot.
-    breaks=[]; missing_volume=False
-    for j in range(len(q)-6,len(q)):
-        pivot=float(high.iloc[j-20:j].max()); base_low=float(low.iloc[j-10:j].min()); width=float(high.iloc[j-10:j].max()/base_low-1)
-        if width>.08 or c.iloc[j]<=pivot or c.iloc[j]<=o.iloc[j] or high.iloc[j]<=low.iloc[j] or (c.iloc[j]-low.iloc[j])/(high.iloc[j]-low.iloc[j])<.7: continue
-        if us and us_short_session(q.index[j]): continue
-        hist=q.iloc[:j]; hist=hist.loc[[not us_short_session(x) for x in hist.index]] if us else hist
-        vv=hist.Volume.tail(20); vol=q.Volume.iloc[j]
-        if len(vv)!=20 or not np.isfinite(vv).all() or not (vv>0).all() or not np.isfinite(vol) or vol<=0:
-            missing_volume=True; continue
-        vr=float(vol/vv.mean())
-        if vr<1.5: continue
-        if not (c.iloc[j:]>=pivot).all(): continue
-        retest=j<len(q)-1 and .99*pivot<=low.iloc[-1]<=1.01*pivot
-        signal=(j==len(q)-1) or (retest and bullish)
-        # A close above pivot is not a permission to chase: require within 1% and <=1 ATR.
-        stop=(float(min(low.iloc[-1],pivot)) if retest else float(min(low.iloc[j],pivot)))*.998
-        floor=max(pivot,prev) if retest else pivot
-        cap=min(pivot*1.01,pivot+atr)
-        older=high.iloc[:j-20]; higher=older[older>max(pivot,last)]
-        resistance=float(higher.min()) if len(higher) else None
-        detail=f'上抜け日 {q.index[j].date()}／上抜け水準 {pivot:.2f}／10日値幅 {width*100:.2f}%／出来高 {vr:.2f}倍／'+('上抜け後の再接近' if retest else '上抜け当日' if j==len(q)-1 else '再接近待ち')
-        breaks.append(result(pivot,floor,cap,stop,resistance,detail,signal,'狭いもみ合い・20日高値突破・出来高確認。'+('上抜け当日または再接近から反発。' if signal else '上抜け水準への再接近・反発を待つ。')))
-    if breaks:
-        rank={'購入候補':0,'監視':1,'見送り':2}; out[names[1]]=min(breaks,key=lambda x:(rank[x['status']],abs(last-x['level'])))
-    else: out[names[1]]=empty('狭いもみ合い（10日幅8%以内）・直前20日高値超・陽線・出来高1.5倍を待つ。短縮取引日は新規上抜け判定外。','判定保留' if missing_volume else '待ち')
-    return out
-
-
-def entry13_assess(setup, entry, stop, cap, qty, unit, fx, trend_floor):
-    if setup['status']!='購入候補': return setup['status'],setup['reason']
-    if trend_floor is None: return '判定保留','週足・日足の必要価格が不足。'
-    floor=max(setup['floor'],trend_floor)
-    limit=min(setup['cap'],cap,stop/.95)
-    if setup['resistance'] is not None: limit=min(limit,(setup['resistance']+1.5*stop)/2.5)
-    if not (entry>trend_floor and floor<=entry<=limit and stop<=setup['stop']+1e-9 and stop<entry):
-        return '見送り',f'想定買値は {floor:.4f}〜{limit:.4f} の範囲・雲等より上、撤退価格は {setup["stop"]:.4f} 以下が必要。高値追い・狭すぎるStop・損失幅超過を禁止。'
-    if fx is None or not np.isfinite(fx) or fx<=0: return '判定保留','為替不足。'
-    if qty<unit: return '見送り','許容損失・資金に対して最低売買単位に届きません。'
-    return '購入条件成立',setup['reason']+f'／想定買値 {entry:.4f} は自動上限 {limit:.4f} 以内。翌営業日の始値と条件を再確認。'
-
 
 st.subheader("第13版｜高値追いを防ぐ購入タイミング")
 st.caption("押し目は支持線へ引きつける。上抜けは十分な出来高と狭い値幅を確認し、上抜け水準から1%以内。両方とも確定足で判定し、上限を超えれば見送り。数値は独自の保守的な研究設定です。")
