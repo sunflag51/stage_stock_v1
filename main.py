@@ -12,7 +12,7 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第5版：既存売買・保有管理と米国11セクター局面診断")
+    st.caption("統合第6版：既存売買・保有管理と米国11セクター回復直前の観察")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -718,6 +718,106 @@ def market_recovery_metrics(frame,prices,ret,macro_rows_):
     return dict(state=state,dd=dd,start=start,active=active,low_day=low_day,low_value=low_value,rebound=rebound,lastshock=lastshock,lastreversal=lastreversal,shock=shock,reversal=reversal,valid=valid,scope=scope,checks=checks,vr=vr,ecount=ecount,evalid=len(evalid),ups=ups,count=count)
 
 
+# ---------- 早期回復の進み具合：既存の4条件と2日連続ルールを共用 ----------
+def recovery_condition_series(prices,ret,rel,t):
+    p=prices[t]; ma=p.rolling(20,min_periods=20).mean()
+    a=ret[5][t]; r5=rel[5][t]; r20=rel[20][t]; delta=r20-r20.shift(5)
+    known=p.rolling(26,min_periods=26).count().eq(26)&a.notna()&r5.notna()&delta.notna()&ma.notna()
+    known=known & np.isfinite(a) & np.isfinite(r5) & np.isfinite(delta) & np.isfinite(p) & np.isfinite(ma)
+    flags=pd.DataFrame({'5日株価':a>0,'5日RS':r5>0,'20日線':p>=ma,'RS勢い':delta>=1},index=p.index)
+    count=flags.sum(axis=1).where(known)
+    eligible=known & count.eq(4)
+    confirmed=eligible & eligible.shift(1,fill_value=False)
+    return dict(p=p,ma=ma,a=a,r5=r5,delta=delta,known=known,flags=flags,count=count,eligible=eligible,confirmed=confirmed)
+
+
+def recovery_watch_metrics(prices,ret,rel):
+    records=[]; history=pd.DataFrame(index=prices.index)
+    for t in SECTORS:
+        v=recovery_condition_series(prices,ret,rel,t)
+        count=v['count']; history[t]=count
+        last=count.iloc[-1]; previous=count.iloc[-2] if len(count)>1 else np.nan
+        known=bool(v['known'].iloc[-1]); confirmed=bool(v['confirmed'].iloc[-1])
+        run=0
+        for yes in reversed(v['eligible'].tolist()):
+            if not yes: break
+            run+=1
+        missing=[]
+        if not known:
+            status='判定保留'; missing=['直近26営業日の価格・RS等の欠損を確認']; priority=5
+        else:
+            a=float(v['a'].iloc[-1]); r=float(v['r5'].iloc[-1]); d=float(v['delta'].iloc[-1]); p=float(v['p'].iloc[-1]); ma=float(v['ma'].iloc[-1]); flags=v['flags'].iloc[-1]
+            if not flags['5日株価']: missing.append(f'5日株価 {a:+.2f}% → 0%超')
+            if not flags['5日RS']: missing.append(f'5日RS {r:+.2f}% → 0%超')
+            if not flags['20日線']: missing.append(f'終値 {p:.2f} → 20日線 {ma:.2f}ドル以上（あと{ma-p:.2f}ドル）')
+            if not flags['RS勢い']: missing.append(f'RS勢い {d:+.2f}pt → +1pt以上（あと{1-d:.2f}pt）')
+            if confirmed:
+                status='連続成立確認済み'; priority=0; missing=['次の営業日も4条件を維持するか確認']
+            elif last==4 and pd.notna(previous):
+                status='4条件成立・連続確認待ち'; priority=1; missing=['次の営業日も4条件が成立すれば連続確認']
+            elif last==4:
+                status='4条件成立・前日不明'; priority=2; missing=['前営業日データ不足。連続成立は未確認']
+            elif last==3:
+                status='あと1条件'; priority=3
+            else:
+                status='回復条件不足'; priority=4
+        change=last-previous if pd.notna(last) and pd.notna(previous) else np.nan
+        records.append(dict(ETF=t,業種=SECTORS[t],状態=status,成立数=last,前日成立数=previous,前日差=change,連続日数=run if known else np.nan,次の確認='／'.join(missing),株価5日=v['a'].iloc[-1],RS5日=v['r5'].iloc[-1],RS勢い=v['delta'].iloc[-1],終値=v['p'].iloc[-1],MA20=v['ma'].iloc[-1],_priority=priority))
+    table=pd.DataFrame(records).sort_values(['_priority','成立数','ETF'],ascending=[True,False,True],na_position='last').drop(columns='_priority')
+    return table,history
+
+
+def recovery_watch_display(prices,ret,rel):
+    from html import escape
+    table,history=recovery_watch_metrics(prices,ret,rel)
+    st.markdown('**回復条件がそろう直前のセクター｜毎日確認する候補**')
+    st.caption('急落起点が未検出でも確認できます。現在の4条件を同じ基準で比較し、2営業日連続なら確認済み。あと1条件でもその後の上昇を保証するわけではありません。')
+    lines=['【回復直前ウォッチ】分析日 '+str(prices.index[-1].date())]
+    for status in ('連続成立確認済み','4条件成立・連続確認待ち','4条件成立・前日不明','あと1条件','回復条件不足','判定保留'):
+        sub=table[table.状態==status]
+        names='、'.join(sub.ETF+' '+sub.業種) or '該当なし'
+        text=status+'：'+names
+        st.write(text); lines.append(text)
+    palette=['#e5e7eb','#cbd5e1','#f9d48b','#f59e0b','#dc2626']
+    h=35+len(table)*44
+    parts=[f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 {h}" width="100%" height="{h}" style="max-width:650px;display:block;margin:auto">','<text x="5" y="16" font-size="11" fill="#111">現在の成立条件数（左から4項目）</text>']
+    for i,(_,r) in enumerate(table.iterrows()):
+        y=24+i*44; n=r['成立数']; known=pd.notna(n)
+        v=recovery_condition_series(prices,ret,rel,r.ETF)
+        parts.append(f'<text x="5" y="{y+12}" font-size="12" font-weight="bold" fill="#111">{r.ETF}</text><text x="5" y="{y+26}" font-size="10" fill="#111">{escape(r.業種)}</text>')
+        for j,(label,ok) in enumerate(v['flags'].iloc[-1].items()):
+            color=('#dc2626' if ok else '#e5e7eb') if known else '#94a3b8'
+            parts.append(f'<rect x="{103+j*38}" y="{y+1}" width="33" height="15" rx="2" fill="{color}"><title>{escape(label)}</title></rect>')
+        label=f'{int(n)}/4' if known else '不足'
+        parts.append(f'<text x="330" y="{y+13}" text-anchor="end" font-size="12" fill="#111">{label}</text><text x="103" y="{y+29}" font-size="10" fill="#111">{escape(r.状態)}</text>')
+    parts.append('</svg>'); sector_svg(''.join(parts),h+4)
+    st.caption('左から：5日株価プラス、5日RSプラス、20日線以上、RS勢い+1pt以上。赤＝成立、薄灰＝未成立、濃灰＝不足。')
+    for _,r in table.iterrows():
+        n=f'{int(r.成立数)}/4' if pd.notna(r.成立数) else '不足'; prev=f'{int(r.前日成立数)}/4' if pd.notna(r.前日成立数) else '不足'
+        run=f'{int(r.連続日数)}営業日' if pd.notna(r.連続日数) else '不明'
+        text=f'{r.ETF} {r.業種}｜{r.状態}｜現在 {n}／前営業日 {prev}／確認できた4条件連続 {run}｜次：{r.次の確認}'
+        lines.append(text)
+        if r.状態 in ('4条件成立・連続確認待ち','4条件成立・前日不明','あと1条件'): st.write(text)
+    with st.expander('11セクターすべての不足条件・詳細'):
+        for _,r in table.iterrows():
+            st.write(f'**{r.ETF} {r.業種}｜{r.状態}**')
+            st.write(r.次の確認)
+    st.markdown('**回復条件の進み具合｜直近20営業日**')
+    recent=history.tail(20); h=40+len(table)*22+18; w=13; x0=68
+    parts=[f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 {h}" width="100%" height="{h}" style="max-width:680px;display:block;margin:auto">']
+    for i,t in enumerate(table.ETF):
+        y=18+i*22; parts.append(f'<text x="4" y="{y+13}" font-size="11" fill="#111">{t}</text>')
+        for j,(date,n) in enumerate(recent[t].items()):
+            label=str(int(n)) if pd.notna(n) else '×'; color=palette[int(n)] if pd.notna(n) else '#94a3b8'; fg='white' if pd.notna(n) and n==4 else '#111'
+            x=x0+j*w; title=f'{date.date()} {t} {label}/4' if pd.notna(n) else f'{date.date()} {t} データ不足'
+            parts.append(f'<rect x="{x}" y="{y}" width="12" height="17" rx="1" fill="{color}"><title>{escape(title)}</title></rect><text x="{x+6}" y="{y+12}" font-size="9" text-anchor="middle" fill="{fg}">{label}</text>')
+    for j in sorted(set([0,len(recent)//2,len(recent)-1])):
+        parts.append(f'<text x="{x0+j*w}" y="{h-14}" font-size="9" text-anchor="{"end" if j==len(recent)-1 else "start"}" fill="#111">{recent.index[j].strftime("%m/%d")}</text>')
+    parts.append('</svg>'); sector_svg(''.join(parts),h+4)
+    st.caption('数字は成立条件数（0〜4）。×は不足。4が2営業日連続で確認済みになります。色・条件数は上昇確率ではありません。')
+    return lines
+
+
 def early_sector_signals(prices,ret,rel,start):
     # A new observation is confirmed on the SECOND consecutive eligible day, not backdated.
     if start is None: return pd.DataFrame()
@@ -725,18 +825,15 @@ def early_sector_signals(prices,ret,rel,start):
     if pos<2: return pd.DataFrame()
     rows=[]
     for t in SECTORS:
-        p=prices[t]; ma=p.rolling(20,min_periods=20).mean(); a=ret[5][t]; r5=rel[5][t]; r20=rel[20][t]; delta=r20-r20.shift(5)
-        # Require complete observations across the longest window.
-        known=p.rolling(26,min_periods=26).count().eq(26)&a.notna()&r5.notna()&delta.notna()&ma.notna()
-        eligible=known&(a>0)&(r5>0)&(p>=ma)&(delta>=1)
-        confirm=eligible&eligible.shift(1,fill_value=False)
+        v=recovery_condition_series(prices,ret,rel,t)
+        p,ma,a,r5,delta,known,eligible,confirm=(v[k] for k in ('p','ma','a','r5','delta','known','eligible','confirmed'))
         # Do not call a continuation of a pre-existing signal a new first signal.
         new=confirm&~confirm.shift(1,fill_value=False)&known.shift(2,fill_value=False)
         history_ok=bool(known.iloc[pos-2:].all()); before=bool(confirm.iloc[pos-1]); hits=new.iloc[pos:]; hits=hits.index[hits]
         first=hits[0] if len(hits) else None
         if not history_ok: status='データ欠損・初回日判定保留'; first=None
         elif before: status='急落前から条件成立（新規とは別）'
-        elif first is None: status='新規回復シグナル未成立'
+        elif first is None: status='新規回復シグナル未成立（当日条件は回復直前ウォッチ参照）'
         elif confirm.iloc[-1]: status='新規シグナル・現在も成立'
         else: status='新規シグナル後に条件失効'
         rows.append(dict(ETF=t,業種=SECTORS[t],初回確認日=str(first.date()) if first is not None else '—',状態=status,現在成立='成立' if confirm.iloc[-1] and history_ok else '未成立' if history_ok else '不足',**{'5日株価':a.iloc[-1],'5日RS':r5.iloc[-1],'20日RS勢い':delta.iloc[-1],'20日線以上':('成立' if p.iloc[-1]>=ma.iloc[-1] else '未成立') if known.iloc[-1] else '不足'},_sort=first if first is not None else pd.NaT))
@@ -774,6 +871,7 @@ def market_recovery_display(data,prices,ret,rel,rows):
         text=f'{label}：{status}｜現在 {fmt(current)}{unit}／基準 {target:.2f}{unit}'
         st.write(('⚪ ' if ok is None else '✅ ' if ok else '🟠 ')+text); lines.append(text)
     st.caption(f'主要ETF比較可能 {m["evalid"]}/4、セクター比較可能 {m["count"]}/11。項目数は市場回復の確率ではありません。ETFの広がりであり個別構成銘柄の騰落数ではありません。')
+    lines.extend(recovery_watch_display(prices,ret,rel))
     st.markdown('**急落後に早く強くなったセクター｜初回確認日順**')
     st.caption('固定条件：5日株価>0、5日RS>0、終値≥20日線、20日RS変化率の5日前差≥+1pt が2営業日連続。2日目に確認し、後から初日へさかのぼりません。現在の強さ・CMF・週足判定は別途確認。')
     start=m['start']; manual=st.checkbox('観察開始日を自分で指定する（急落未検出時にも使用可能）',value=False,key='early_manual')
