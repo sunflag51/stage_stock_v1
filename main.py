@@ -9,10 +9,10 @@ import streamlit as st
 from engine import indicators,evaluate,size
 
 st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layout="wide")
-page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
+page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較","第2ステージ限定・5年検証"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第10版：既存売買・保有管理・統合投資成績検証")
+    st.caption("統合第11版：第2ステージ限定ルール・5年資産検証")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -1539,7 +1539,7 @@ def combined_validation_display(data,prices,rs,ret,rel,episodes,start,fee):
 
 def sector_dashboard(anchor, now):
     st.title('米国11セクター｜強弱・資金の動き')
-    st.caption('統合第10版｜市場・週足・RS・CMF・損失管理の統合検証')
+    st.caption('統合第11版｜従来の市場比較（第10版研究を保持）')
     st.caption('SPYを米国大型株市場の基準として、配当調整済み日足を比較します。実際のETF資金流入額ではありません。')
     through=min(anchor,confirmed_through(now,'SPY'))
     period=st.radio('比較期間（営業日）',[5,20,60],index=1,horizontal=True,key='sector_period')
@@ -1647,6 +1647,188 @@ def sector_dashboard(anchor, now):
         lines.append(f'  局面：{row["局面"]}｜理由：{row["局面理由"]}｜次：{row["次の条件"]}｜確定週 {v["week"]}｜終値 {v["close"]:.2f}｜20/50/200日線 {v["ma20"]:.2f}/{v["ma50"]:.2f}/{v["ma200"]:.2f}｜30週線 {v["wma"]:.2f}｜直近4確定週が30週線超 {"成立" if v["above4"]==1 else "未成立" if v["above4"]==0 else "不足"}｜前週比 {v["w1"]:+.2f}%｜4週前比 {v["w4"]:+.2f}%｜5日株価 {v["ret5"]:+.2f}%｜20日株価 {v["ret20"]:+.2f}%｜20日RS {v["rs20"]:+.2f}%｜RS平均乖離 {v["gap"]:+.2f}%｜RS勢い {v["delta"]:+.2f}pt｜長期RS {v["longrs"]:+.2f}%｜CMF5日前差 {v["cmf_delta"]:+.3f}'.replace('nan','不足'))
     st.code('\n'.join(lines+summary_lines+recovery_lines+validation_lines+['相談：市場の強弱とセクターの変化、改善シグナルと統合検証の成績を解説してください。']),language=None)
 
+
+# ---------- 第11版：第2ステージ限定（独立した資産検証） ----------
+STAGE2_RULES={
+    '第2ステージのみ': ((),False),
+    '第2ステージ＋市場': (('市場',),False),
+    '第2ステージ＋RS': (('RS',),False),
+    '第2ステージ＋CMF': (('CMF',),False),
+    '第2ステージ＋全追加条件': (('市場','RS','CMF'),False),
+    '第2ステージ＋Stop': ((),True),
+    '第2ステージ＋全追加条件＋Stop': (('市場','RS','CMF'),True),
+}
+
+def stage2_series(close):
+    """Strict mechanical weekly proxy; no unfinished week or future prices."""
+    idx=close.index
+    g=close.resample('W-FRI')
+    w=g.last().where(g.count()==g.size())
+    if len(idx) and idx[0].weekday()!=0: w=w.iloc[1:]
+    ma=w.rolling(30,min_periods=30).mean()
+    w1=(ma/ma.shift(1)-1)*100; w4=(ma/ma.shift(4)-1)*100
+    above=(w>ma).astype(float).where(w.notna()&ma.notna()).rolling(4,min_periods=4).sum()
+    known=w.notna()&ma.notna()&w1.notna()&w4.notna()&above.notna()
+    state=(above.eq(4)&w1.gt(0)&w4.gt(0)).where(known)
+    # Friday-labelled close is only available on/after Friday. Holiday Friday is conservative.
+    week=pd.DataFrame({'stage':state,'ma':ma,'w1':w1,'w4':w4,'above':above,'weekclose':w,'week':w.index},index=w.index)
+    return week.reindex(idx,method='ffill')
+
+
+def stage2_label(v):
+    return '判定保留' if pd.isna(v) else '第2ステージ条件成立' if bool(v) else '第2ステージ条件外'
+
+
+def stage2_price_valid(f):
+    a=f[['Open','High','Low','Close']]
+    return np.isfinite(a).all(axis=1)&a.gt(0).all(axis=1)&f.High.ge(a[['Open','Low','Close']].max(axis=1))&f.Low.le(a[['Open','High','Close']].min(axis=1))
+
+
+def stage2_portfolio(data,idx,stages,features,start,fee,slots,axes=(),stop_pct=None,initial=10000.):
+    """Weekly state from prior close only. One entry per confirmed stage episode.
+    Optional filters are entry-only. No future price validity used to select trades.
+    All prices are prechecked by caller; individual held bars checked defensively.
+    """
+    cost=fee/10000.; cash=float(initial); held={}; used=set(); trades=[]; equity=[]; exposure=[]; skipped=0; unknown=0; gaps=0
+    frames={t:data[t].reindex(idx) for t in stages}
+    first=int(idx.searchsorted(start))
+    valid={t:stage2_price_valid(q).to_numpy() for t,q in frames.items()}
+    oo={t:q.Open.to_numpy() for t,q in frames.items()}; cc={t:q.Close.to_numpy() for t,q in frames.items()}; ll={t:q.Low.to_numpy() for t,q in frames.items()}
+    flags={t:z.stage.to_numpy() for t,z in stages.items()}; ma={t:z.ma.to_numpy() for t,z in stages.items()}
+    filt={t:features[t][list(axes)].to_numpy() for t in stages}
+    def sell(t,i,p,why):
+        nonlocal cash
+        z=held.pop(t); proceeds=z['qty']*p*(1-cost); cash+=proceeds
+        trades.append({'ETF':t,'判定日':idx[z['i']-1],'買付日':idx[z['i']], '決済日':idx[i], '買付価格':z['entry'],'決済価格':p,'投資額':z['paid'],'損益額':proceeds-z['paid'],'損益率':100*(proceeds/z['paid']-1),'保有営業日':i-z['i']+1,'理由':why})
+    def good(v): return pd.notna(v) and bool(v)
+    for i in range(first,len(idx)):
+        if i==0: raise ValueError('検証開始前の判定日が不足')
+        j=i-1
+        # Prior session has confirmed stage exit; immediate liquidation at next open.
+        for t in stages:
+            v=flags[t][j]
+            if not good(v): used.discard(t)
+            if t in held:
+                p=float(oo[t][i]); z=held[t]
+                if not np.isfinite(p) or p<=0: raise ValueError(f'{idx[i].date()} {t} 始値不足')
+                if stop_pct is not None and p<=z['stop']: sell(t,i,p,'窓開けStop')
+                elif not good(v): sell(t,i,p,'第2ステージ終了' if pd.notna(v) else '週足判定不明・撤退')
+        opening=cash+sum(z['qty']*float(oo[t][i]) for t,z in held.items())
+        # One entry per episode; if filters/slots unavailable, retry while still in Stage 2.
+        if i<len(idx)-1:
+            for t in sorted(stages):
+                if t in used or t in held: continue
+                if not good(flags[t][j]): continue
+                f=filt[t][j]
+                if any(pd.isna(v) for v in f): unknown+=1; continue
+                if not all(bool(v) for v in f): continue
+                p=float(oo[t][i]); prior=float(cc[t][j])
+                if not (np.isfinite(p) and p>0 and prior>ma[t][j] and p>ma[t][j]): gaps+=1; continue
+                if len(held)>=slots or cash<=1e-8: skipped+=1; continue
+                paid=min(cash,opening/slots); qty=paid/(p*(1+cost)); cash-=paid
+                held[t]={'i':i,'entry':p,'qty':qty,'paid':paid,'stop':p*(1-(stop_pct or 0)/100)}; used.add(t)
+        for t in list(held):
+            z=held[t]
+            if not valid[t][i]: raise ValueError(f'{idx[i].date()} {t} 保有中のOHLC異常')
+            if stop_pct is not None and ll[t][i]<=z['stop']: sell(t,i,z['stop'],'日中Stop')
+        invested=sum(z['qty']*float(cc[t][i]) for t,z in held.items())
+        exposure.append((idx[i],100*invested/(cash+invested)))
+        if i==len(idx)-1:
+            for t in list(held): sell(t,i,float(cc[t][i]),'検証末評価用決済')
+        equity.append((idx[i],cash+sum(z['qty']*float(cc[t][i]) for t,z in held.items())))
+    return pd.Series(dict(equity),dtype=float),pd.DataFrame(trades),pd.Series(dict(exposure),dtype=float),{'枠待ち日銘柄':skipped,'追加条件不明日銘柄':unknown,'30週線下買付見送り日銘柄':gaps}
+
+
+def stage2_stats(eq,tr,exposure,initial=10000.):
+    days=max(1,(eq.index[-1]-eq.index[0]).days+1); total=eq.iloc[-1]/initial
+    returns=eq.pct_change(); returns.iloc[0]=eq.iloc[0]/initial-1
+    sd=returns.std(); pnl=tr['損益額'] if not tr.empty else pd.Series(dtype=float)
+    loss=-pnl[pnl<0].sum(); gain=pnl[pnl>0].sum()
+    return {'資産損益%':100*(total-1),'年率%':100*(total**(365.25/days)-1),'最大DD%':100*(eq/eq.cummax().clip(lower=initial)-1).min(),'平均稼働率%':exposure.mean(),'取引数':len(tr),'利益割合%':100*(pnl>0).mean() if len(pnl) else np.nan,'平均保有日数':tr['保有営業日'].mean() if len(tr) and '保有営業日' in tr else np.nan,'PF':gain/loss if loss>0 else np.nan,'Sharpe(無リスク0)':returns.mean()/sd*np.sqrt(252) if pd.notna(sd) and sd>0 else np.nan}
+
+
+def stage2_dashboard(anchor,now):
+    st.title('第2ステージ限定｜5年間の売買検証')
+    st.caption('統合第11版・改善シグナルは入口にしません。米国11セクターETFの研究専用。個別株・旧押し目手法の成績ではありません。')
+    st.markdown('**売買の基本ルール**')
+    st.write('直近4確定週の終値が各30週線より上、30週線の前週比と4週前比がともにプラスなら、第2ステージ条件成立。正式なワインスタイン法の機械的近似で、もみ合い突破・出来高は必須にしません。第1・3・4の個別分類は行いません。')
+    st.write('新規買付は第2ステージ中のみ。前営業日終値と買付日の始値が直近確定30週線を超えることも必要。週足条件終了・不明を認識したら翌営業日始値で全決済。保護Stopは例外としていつでも優先し、同じステージ中は買い直しません。検証開始時に成立中なら買付可。')
+    st.caption('週足は金曜ラベルが到来してから利用（休場金曜は次の営業日以降に判定反映）。週の途中で下落しても次の確定週までは週足判定が残ります。未来のステージ終了は予測できず、売却約定が第2ステージ外になることがあります。')
+    if st.button('長期データのキャッシュを消去',key='stage2_refresh'):
+        sector_download.clear(); st.session_state.pop('stage2_run',None)
+    with st.form('stage2_settings'):
+        years=st.selectbox('検証期間',[1,3,5],index=2,format_func=lambda v:f'過去{v}年')
+        slots=st.selectbox('同時保有上限',[1,3,5,11],index=2)
+        stop=st.number_input('固定Stop（購入価格からの下落％）',1.,20.,5.,step=1.)
+        fee=st.number_input('片道コスト（bp）',0.,100.,10.,step=5.)
+        initial=st.number_input('初期資金（米ドル）',100.,10000000.,10000.,step=100.)
+        run=st.form_submit_button('第2ステージ限定の検証を実行')
+    if run: st.session_state['stage2_run']=(anchor,years,slots,stop,fee,initial)
+    saved=st.session_state.get('stage2_run')
+    if not saved or saved[0]!=anchor:
+        st.info('設定を確認して実行してください。5年を初期選択しています。'); return
+    _,years,slots,stop,fee,initial=saved
+    through=min(anchor,confirmed_through(now,'SPY'))
+    with st.spinner('SPYと11セクターの長期データ取得・検証中'):
+        data,errors=sector_download(through,int(years)*366+460)
+    if any(t not in data or data[t].empty for t in ['SPY',*SECTORS]):
+        st.error('全12銘柄の取得が必要です。欠損銘柄：'+', '.join(t for t in ['SPY',*SECTORS] if t not in data or data[t].empty)); return
+    prices,rs,ret,rel,*_=sector_calculate(data,through,20); idx=prices.index
+    end=idx[-1]; start=end-pd.DateOffset(years=int(years)); ix=idx[idx>=start]
+    if len(ix)<2 or idx[0]>start-pd.Timedelta(days=400): st.error('検証期間または準備期間の不足。成績は表示しません。'); return
+    # Reject incomplete OHLC across universe during research interval; no cherry-picked omission.
+    missing={t:int((~stage2_price_valid(data[t].reindex(ix))).sum()) for t in ['SPY',*SECTORS]}
+    if any(missing.values()): st.error('検証期間のOHLC欠損・異常のため保留：'+str({t:n for t,n in missing.items() if n})); return
+    stages={t:stage2_series(prices[t]) for t in SECTORS}; features=combined_features(data,prices,rs,ret,rel)
+    st.caption(f'検証期間 {start.date()}〜{end.date()}／最初の取引日 {ix[0].date()}／{len(ix)}営業日／データ上限 {through}／準備開始 {idx[0].date()}。SPY取得日を営業日基準とし、取引所カレンダーとの独立照合は未実施。')
+    if end.date()!=anchor: st.warning('選択日とSPY最終日が異なります。実際の検証終了日は上記です。')
+    st.caption('市場・RS・CMFは買付時のみ追加確認（既存第10版と同じ基準）。RS：20日RSと長期RSともに正。CMF：−0.05以上（中立含む）。市場：SPYの上昇または急落後反発。保有中の追加条件悪化は単独では撤退にしません。')
+    st.caption('信用なし、端株可、始値時点資産を最大枠で均等配分。枠不足はコード順、空き次第再確認。期末は全方式を終値で評価用決済。固定Stopは窓開け時は始値、日中はStop価格と仮定。現金金利・税・為替・追加スリッページなし。')
+    rows=[]; curves={}; exps={}; trades=[]; annual=[]; infos={}
+    with st.spinner('7つの第2ステージ限定方式を同じ条件で比較中'):
+        for name,(axes,stopped) in STAGE2_RULES.items():
+            eq,tr,exp,info=stage2_portfolio(data,idx,stages,features,start,float(fee),int(slots),axes,float(stop) if stopped else None,float(initial))
+            curves[name]=eq; exps[name]=exp; infos[name]=info
+            rows.append({'方式':name,**stage2_stats(eq,tr,exp,float(initial))})
+            if not tr.empty: trades.append(tr.assign(方式=name))
+    cost=float(fee)/10000; q=data['SPY'].reindex(ix); spy=float(initial)*q.Close/(q.Open.iloc[0]*(1+cost)); spy.iloc[-1]*=1-cost
+    tr=pd.DataFrame([{'損益額':spy.iloc[-1]-initial,'保有営業日':len(ix)}]); curves['SPY継続保有']=spy; exps['SPY継続保有']=pd.Series(100.,index=ix)
+    rows.append({'方式':'SPY継続保有',**stage2_stats(spy,tr,exps['SPY継続保有'],float(initial))})
+    table=pd.DataFrame(rows); st.subheader('① 資産全体の成績'); st.dataframe(table.round(3),hide_index=True,use_container_width=True)
+    st.line_chart(pd.DataFrame(curves)); st.caption('最大DDは終値資産の最高値からの下落。平均稼働率は日々の終値時点（期末評価決済前）の投資額割合。PFは利益総額÷損失総額、損失ゼロは不足表示。Sharpeは日次変化率・無リスク金利0の参考値。')
+    st.subheader('② 年別の資産成績（途中年を含む）')
+    for name,eq in curves.items():
+        prior=float(initial)
+        for year,group in eq.groupby(eq.index.year):
+            annual.append({'方式':name,'年':year,'損益%':100*(group.iloc[-1]/prior-1)}); prior=group.iloc[-1]
+    at=pd.DataFrame(annual); st.dataframe(at.pivot(index='方式',columns='年',values='損益%').round(2),use_container_width=True)
+    st.subheader('③ 現在の第2ステージ判定')
+    cur=[]
+    for t,s in stages.items():
+        v=s.iloc[-1]; f=features[t].iloc[-1]
+        cur.append({'ETF':t,'業種':SECTORS[t],'判定':stage2_label(v.stage),'確定週':str(pd.Timestamp(v.week).date()) if pd.notna(v.week) else '不足','週終値':v.weekclose,'30週線':v.ma,'前週比%':v.w1,'4週前比%':v.w4,'30週線上の週数/4':v.above,'日足終値':prices[t].iloc[-1],'市場':f['市場'],'RS':f['RS'],'CMF':f['CMF']})
+    ct=pd.DataFrame(cur); st.dataframe(ct.round(3),hide_index=True,use_container_width=True)
+    focus=st.selectbox('第2ステージ期間を視覚確認するETF',list(SECTORS),index=6,key='stage2_focus')
+    z=stages[focus].loc[ix]; p=prices[focus].loc[ix]; st.line_chart(pd.DataFrame({'終値':p,'30週線（確定値）':z.ma,'第2ステージ部分':p.where(z.stage.eq(True))}))
+    st.caption('第2ステージの部分だけ別線で表示。週足の判定であり、当日の新規買付確定ではありません。')
+    trall=pd.concat(trades,ignore_index=True) if trades else pd.DataFrame()
+    with st.expander('④ 取引明細・データ確認'):
+        st.dataframe(trall.round(3),hide_index=True,use_container_width=True)
+        st.dataframe(pd.DataFrame(infos).T,use_container_width=True)
+        coverage=pd.DataFrame({t:{'判定可能日':int(s.loc[ix].stage.notna().sum()),'第2ステージ日':int(s.loc[ix].stage.eq(True).sum()),'OHLC異常日':missing[t]} for t,s in stages.items()}).T
+        st.dataframe(coverage,use_container_width=True)
+        st.download_button('取引明細CSV',trall.to_csv(index=False).encode('utf-8-sig'),'stage2_trades.csv','text/csv')
+        st.download_button('日次資産・稼働率CSV',pd.concat({'資産':pd.DataFrame(curves),'稼働率':pd.DataFrame(exps)},axis=1).to_csv().encode('utf-8-sig'),'stage2_equity.csv','text/csv')
+    st.subheader('⑤ ChatGPTへの相談文（コピー）')
+    lines=[f'【第2ステージ限定検証・第11版】{start.date()}〜{end.date()}／{len(ix)}営業日／資金{initial:.0f}ドル／最大{slots}枠／Stop{stop:.1f}%／片道{fee:.1f}bp','第2ステージ代理：直近4確定週が各30週線超・30週線前週比と4週前比が正。翌日始値買付・週足条件終了後翌始値決済。追加条件は入口だけ。同一ステージ1回。期末評価用決済。']
+    for r in rows: lines.append('／'.join(f'{k} {v:.3f}' if isinstance(v,(float,np.floating)) and np.isfinite(v) else f'{k} {v}' for k,v in r.items()).replace('nan','不足'))
+    lines+=['年別 '+str(r) for r in annual]+['現在 '+str(r) for r in cur]+['判定可能日 '+str({t:int(s.loc[ix].stage.notna().sum()) for t,s in stages.items()}),'OHLC異常日 '+str(missing),'研究用。税・為替・実約定未反映。条件の最適化・未知期間での検証は未実施。','相談：第2ステージ限定の投資成績、条件追加・Stopの効果、資金稼働率を確認してください。']
+    st.code('\n'.join(lines),language=None)
+
+
+if page=="第2ステージ限定・5年検証":
+    stage2_dashboard(anchor,now)
+    st.stop()
 
 if page=="米国11セクター比較":
     sector_dashboard(anchor,now)
@@ -2047,6 +2229,16 @@ currency = "ドル" if us else "円"
 watch, weekly_reason, week_end, weekly_details = weekly_watch(
     d, day, base_weeks, max_width, min_volume, currency
 )
+# 第11版の厳格な週足ゲートを既存の個別株売買にも追加する。
+strict_stage = stage2_series(d.Close).iloc[-1]
+strict_stage_ok = pd.notna(strict_stage.stage) and bool(strict_stage.stage)
+if not strict_stage_ok:
+    watch = '判定保留' if pd.isna(strict_stage.stage) else '監視対象外'
+    weekly_reason = '第11版・第2ステージ限定条件：'+stage2_label(strict_stage.stage)+'。直近4確定週の各終値が30週線超、前週比・4週前比ともに正が必要。旧判定：'+weekly_reason
+elif pd.isna(strict_stage.ma) or r.Close<=strict_stage.ma:
+    watch = '監視対象外'
+    weekly_reason = '第2ステージ週足条件は成立。ただし日足終値が確定30週線以下のため新規購入見送り。'+weekly_reason
+st.info('第11版・第2ステージ限定：'+stage2_label(strict_stage.stage)+'。週足条件外では新規買付を行いません。既存の日足・資金・監視条件も必要。')
 overview = st.container()
 with overview.expander("週足（しゅうあし）と日足（ひあし）の読み方"):
     st.write("ローソク足1本が表す期間は、週足なら1週間、日足なら1営業日です。押し目とは、上昇の途中で株価が一時的に下がる場面です。")
@@ -2738,7 +2930,7 @@ def holding_checklist(raw, day, rs_now, rs_avg, cmf_value, level, currency, actu
 def holding_section():
     st.divider()
     st.header('保有株の管理｜利益を守る・撤退を判断する')
-    st.caption('新規購入の「見送り」は、保有株の売却指示ではありません。こちらは別のルールです。')
+    st.caption('第11版：第2ステージ週足条件が終了した場合は撤退を検討する必須ルール。損失管理は常に優先します。実際の注文は行いません。')
     k = 'holding_' + symbol + '_'
     if not st.checkbox('この銘柄をすでに保有している', key=k+'enabled'):
         st.info('保有している場合は上のチェックを入れてください。')
@@ -2817,6 +3009,10 @@ def holding_section():
     if len(pairs) and pairs.index[-1]==d.index[-1]:
         rs_now=float(pairs.iloc[-1].rs); rs_avg=float(pairs.iloc[-1].rs_ma20)
     checks=holding_checklist(d,day,rs_now,rs_avg,cmf_value,level,currency,actual_close=close)
+    if not strict_stage_ok:
+        st.error('第2ステージ限定ルール：'+stage2_label(strict_stage.stage)+'。'+('新規購入・追加購入禁止、翌営業日始値での撤退が研究上のルールです。' if pd.notna(strict_stage.stage) else '買い増し禁止。データ確認と保有リスクの確認が必要です。'))
+        if not ((level>0 and close<=level) or (max_loss>0 and -pnl>=max_loss) or breached.any()):
+            status='第2ステージ終了・撤退条件' if pd.notna(strict_stage.stage) else '第2ステージ判定保留・保有リスク確認'
     # Separate actual status triggers from supplementary trend observations.
     triggers = {'50日線（中期）','30週線（長期）','30週線の向き（前週比）','RS（市場との相対強度）','CMF20（売買圧力）'}
     warnings_now=[x for x in checks if x['項目'] in triggers and x['判定']=='警戒']
@@ -2833,7 +3029,7 @@ def holding_section():
     if breached.any(): st.warning('過去の撤退条件成立履歴は指標が改善しても消えません。保有計画の再確認が必要です。')
     if level<=0: st.warning('撤退価格が未設定のため保有継続判定は保留です。')
     st.write('保有継続候補の条件：設定した撤退ラインより終値が上にあり、過去の撤退条件成立履歴がなく、上記の警戒条件に該当せず、必要な指標が取得でき、20日線が上向きであること。')
-    st.write('悪化の目安と実際の撤退条件は別です。移動平均やRSの悪化だけでは自動撤退になりません。')
+    st.write('日足の悪化は警戒材料。第11版では第2ステージ週足条件終了を独立した撤退条件とし、Stopは常に優先します。自動注文はしません。')
     if level>0:
         st.write(f'実際の撤退条件：終値が {level:,.4f}{currency} 以下。現在との差 {close-level:+,.4f}{currency}（終値比 {(close-level)/close*100:+.2f}％）。')
     else: st.write('実際の撤退条件：未設定。')
@@ -2855,6 +3051,8 @@ def holding_section():
         st.error('次に確認すること：設定した撤退条件に到達。注文や実際の保有状況を確認してください。')
     elif breached.any():
         st.warning('次に確認すること：適用期間内に撤退条件に達した履歴があります。保有を続けた理由と現在のルールを確認してください。')
+    elif not strict_stage_ok:
+        st.warning('次に確認すること：第2ステージ条件外または不明。新規・追加購入は行わず、撤退計画・データを確認してください。')
     elif level<=0:
         st.warning('次に確認すること：損失を制限する撤退価格または許容損失を設定してください。')
     else:
