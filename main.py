@@ -1033,14 +1033,39 @@ def holding_quotes(ticker, start, end):
         return clean_quotes(raw, ticker).loc[:pd.Timestamp(end)]
 
 
-def holding_rules(history, cost, original_stop, activation, trail):
+def holding_rules(history, cost, original_stop, activation, trail, effective_date=None):
     closes = history.Close.astype(float)
     peak = closes.cummax()
-    activated = peak >= cost + cost*activation/100
-    trailing = (peak*(1-trail/100)).where(activated)
-    effective = trailing.fillna(original_stop).clip(lower=original_stop).cummax()
-    breached = closes <= effective
+    activated = peak >= cost * (1 + activation/100)
+    trailing = (peak*(1-trail/100)).where(activated).fillna(0).cummax()
+    manual = pd.Series(float(original_stop), index=closes.index)
+    if effective_date is not None:
+        manual.loc[manual.index < pd.Timestamp(effective_date)] = 0.0
+    effective = pd.concat([trailing, manual], axis=1).max(axis=1).cummax()
+    breached = (effective > 0) & (closes <= effective)
     return peak, activated, effective, breached
+
+
+def holding_trend(raw, day, rs_weak, cmf_value):
+    close = float(raw.Close.iloc[-1])
+    m20 = raw.Close.rolling(20).mean()
+    m50 = raw.Close.rolling(50).mean()
+    weeks = raw.Close.resample('W-FRI').last().loc[:pd.Timestamp(day)]
+    m30 = weeks.rolling(30).mean()
+    if len(m20)<25 or len(m50)<55 or len(m30)<31 or not all(np.isfinite(x) for x in [m20.iloc[-1],m20.iloc[-6],m50.iloc[-1],m50.iloc[-6],m30.iloc[-1],m30.iloc[-2]]):
+        return '判定保留（移動平均データ不足）', '必要な日足・確定週足が不足しています。'
+    short, medium, long = m20.iloc[-1], m50.iloc[-1], m30.iloc[-1]
+    weak_medium = close < medium and m50.iloc[-1] < m50.iloc[-6]
+    weak_long = close < long and m30.iloc[-1] < m30.iloc[-2]
+    if weak_long or (weak_medium and close < long):
+        return '上昇トレンド崩れの警戒', '中長期の支持と移動平均の方向が悪化しています。反発だけで上昇回復とは判断しません。'
+    if close < medium or close < long or m30.iloc[-1] < m30.iloc[-2] or rs_weak is True or (np.isfinite(cmf_value) and cmf_value < -.05):
+        return '上昇トレンド悪化に注意', '中長期の支持・相対強度・売買圧力のいずれかが弱くなっています。'
+    if m20.iloc[-1] > m20.iloc[-6] and m30.iloc[-1] >= m30.iloc[-2] and close >= medium and close >= long:
+        if close <= short*1.02:
+            return '通常の押し目候補', '20日線付近または下側ですが、50日線・30週線を維持し、短期線と長期線の方向は良好です。押し目の成功は未確定です。'
+        return '上昇トレンド維持候補', '20日線より2％超上にあり、中長期の支持も維持しています。'
+    return '方向確認待ち', '上昇維持と押し目の条件がそろっていません。'
 
 
 def holding_section():
@@ -1055,6 +1080,7 @@ def holding_section():
     cost = st.number_input('実際の平均購入価格（'+currency+'）', min_value=0.0, value=0.0, format='%.4f', key=k+'cost')
     shares = st.number_input('現在の保有株数', min_value=0, value=0, step=1, key=k+'shares')
     original_stop = st.number_input('自分で決めた最低撤退価格（'+currency+'）', min_value=0.0, value=0.0, format='%.4f', key=k+'stop', help='0は未設定。新規購入用の撤退候補を自動で流用しません。')
+    stop_date = st.date_input('最低撤退価格を設定・変更した日（この日から適用）', value=day, min_value=bought if bought<=day else day, max_value=day, key=k+'stop_date')
     max_loss = st.number_input('保有株全体の許容損失（'+currency+'、0は未設定）', min_value=0.0, value=0.0, key=k+'loss')
     with st.expander('利益を守る設定（変更できます）', expanded=True):
         activation = st.number_input('購入価格から何％上昇したら利益保護を始めるか', min_value=1.0, max_value=1000.0, value=10.0, step=1.0, key=k+'activate')
@@ -1077,8 +1103,15 @@ def holding_section():
         return
     st.caption('保有株の損益は配当調整をしない終値を使用します。株式分割・併合があった場合、購入価格と株数を現在の株式単位に合わせて入力してください。複数回購入の場合は一括購入としての近似です。')
     close = float(held.Close.iloc[-1]); pnl=(close-cost)*shares
-    peak, active, effective, breached = holding_rules(held, cost, original_stop, activation, trail)
+    peak, active, effective, breached = holding_rules(held, cost, original_stop, activation, trail, stop_date)
     level = float(effective.iloc[-1]); peak_now=float(peak.iloc[-1])
+    risk_floor = max(0., cost-max_loss/shares) if max_loss>0 else 0.
+    level = max(level, risk_floor)
+    rs_weak = None
+    if len(pairs) and pairs.index[-1]==d.index[-1] and pd.notna(pairs.iloc[-1].rs_ma20):
+        rs_weak = bool(pairs.iloc[-1].rs < pairs.iloc[-1].rs_ma20)
+    cmf_value = float(r.CMF) if pd.notna(r.CMF) else np.nan
+    trend, trend_reason = holding_trend(raw, day, rs_weak, cmf_value)
     ma20=raw.Close.rolling(20).mean().iloc[-1]; ma50=raw.Close.rolling(50).mean().iloc[-1]
     weekly = raw.Close.resample('W-FRI').last().loc[:pd.Timestamp(day)]
     ma30=weekly.rolling(30).mean().iloc[-1] if len(weekly) else np.nan
@@ -1099,10 +1132,23 @@ def holding_section():
         status='過去に撤退条件成立・保有計画を再確認'; st.warning(status)
     elif level<=0:
         status='撤退価格未設定・保有判断保留'; st.warning(status)
-    elif notes:
+    elif notes or '警戒' in trend or '注意' in trend:
         status='保有中の警戒・利益保護を再確認'; st.warning(status)
     else:
         status='保有継続候補（設定した撤退条件は未成立）'; st.info(status)
+    st.subheader('初心者向け・保有株の総合診断')
+    st.markdown(f'**株価の状態：{trend}**')
+    st.write(trend_reason)
+    if rs_weak is None or not np.isfinite(cmf_value): st.caption('RSまたはCMFが不足しています。株価による診断は参考です。')
+    st.caption('独自の目安：20日線から上方2％以内、50日線・30週線以上、20日線の5営業日前比が上昇、30週線が横ばい以上なら押し目候補。中長期線割れ・RS弱化・CMF売り圧力は警戒。撤退価格は株価状態より優先します。')
+    if level>0 and close<=level:
+        st.error('次に確認すること：設定した撤退条件に到達。注文や実際の保有状況を確認してください。')
+    elif breached.any():
+        st.warning('次に確認すること：適用期間内に撤退条件に達した履歴があります。保有を続けた理由と現在のルールを確認してください。')
+    elif level<=0:
+        st.warning('次に確認すること：損失を制限する撤退価格または許容損失を設定してください。')
+    else:
+        st.info(f'次に確認すること：終値が {level:,.2f}{currency} 以下になるか、上昇トレンドの警戒が強まるかを確認。')
     st.write(f'分析日：{day} ／ 新規購入判定：{choice}（保有判定とは別）')
     c1,c2=st.columns(2)
     c1.metric('保有株の終値',f'{close:,.2f}{currency}')
@@ -1117,15 +1163,31 @@ def holding_section():
         st.write(f'ラインで売却できた場合の購入価格からの損益：{(level-cost)*shares:+,.2f}{currency} ／ 現在の評価額との差：{(level-close)*shares:+,.2f}{currency}')
         if level<=cost: st.caption('このラインでは購入価格以上の利益は確保できません。')
         if max_loss>0 and (cost-level)*shares>max_loss: st.warning('撤退ラインでの想定損失が許容損失を超えます。設定を再確認してください。')
+    st.subheader('どれだけ利益を守れるか')
+    if level>0:
+        saved=(level-cost)*shares
+        st.metric('撤退価格で約定した場合の損益',f'{saved:+,.2f}{currency}')
+        if pnl>0 and level<close:
+            st.metric('現在の含み利益のうち残る割合（参考）',f'{max(0,saved)/pnl*100:.2f}％')
+        elif pnl<=0: st.caption('現在は含み利益がないため、利益維持率は計算しません。')
+        else: st.caption('撤退条件に到達済みのため、利益維持率は表示しません。')
+        if risk_floor>0: st.caption(f'許容損失から計算した最低水準：{risk_floor:,.2f}{currency}（分析日時点）')
+    sim = st.number_input('比較したい撤退価格（試算のみ・実際の判定は変えません）', min_value=0.0, value=float(level if level>0 else close), format='%.4f', key=k+'sim')
+    if sim>0:
+        simulated=(sim-cost)*shares
+        st.write(f'試算損益：{simulated:+,.2f}{currency} ／ 現在値との差：{(sim-close)*shares:+,.2f}{currency}')
+        if pnl>0 and sim<close: st.write(f'現在の利益を残せる割合：{max(0,simulated)/pnl*100:.2f}％')
+        if sim>=close: st.warning('試算価格は現在値以上です。指定価格で売却できる保証はありません。')
     if partial_gain>0:
         partial_price=cost+cost*partial_gain/100
         if close>=partial_price:
             st.info(f'一部利益確定の検討水準 {partial_price:,.2f}{currency} に到達しています。売却株数は別途判断してください。撤退条件が成立している場合はそちらを優先して確認します。')
         else:
             st.caption(f'一部利益確定の検討水準：{partial_price:,.2f}{currency}（あと {partial_price-close:,.2f}{currency}）')
-    if breached.any(): st.warning(f'入力したルールを購入日から適用すると、最初の終値ベースの撤退条件成立日は {breached[breached].index[0].date()} です。実際の売却履歴ではありません。')
+    if breached.any(): st.warning(f'現行の利益保護設定を購入日から試算し、最低撤退価格を指定日から適用した場合、最初の終値ベースの撤退条件成立日は {breached[breached].index[0].date()} です。実際の売却履歴ではありません。')
     if not original_stop: st.caption('最低撤退価格は未設定です。利益保護が始まる前の損失を制限する価格はありません。')
     graph=pd.DataFrame({'終値':held.Close,'購入価格':cost,'撤退判定ライン':effective.where(effective>0)},index=held.index)
+    if risk_floor>0: graph.loc[graph.index[-1],'撤退判定ライン']=level
     st.line_chart(graph)
     st.subheader('今後確認する価格と理由')
     for label,value in [('20日線（短期）',ma20),('50日線（中期）',ma50),('30週線（長期）',ma30)]:
@@ -1133,8 +1195,8 @@ def holding_section():
         else: st.caption(label+'：データ不足')
     for note in notes: st.warning(note)
     if not notes: st.caption('取得できた警戒指標には該当なし。データ不足の指標は判定できません。')
-    st.caption('終値判定は日中の逆指値注文ではありません。急落・窓開けで損失が拡大することがあります。手数料、税金、配当は含めません。過去の最高終値は取得した購入日以降のみを使用します。設定はこのセッション内で保持します。')
-    summary='\n'.join(['【保有株の管理・相談】',f'{symbol}｜{day}｜購入日 {bought}',f'保有判定：{status}／新規購入判定：{choice}',f'平均購入価格 {cost:.2f}{currency}／保有 {shares}株／終値 {close:.2f}{currency}',f'含み損益 {pnl:+.2f}{currency}／最高終値 {peak_now:.2f}{currency}',f'最低撤退価格 {original_stop:.2f}（0は未設定）／利益保護開始 +{activation:g}％／最高終値から -{trail:g}％',f'現在の撤退判定ライン {level:.2f}{currency}（0は未設定）／許容損失 {max_loss:.2f}{currency}（0は未設定）',f'一部利益確定の検討利益率 {partial_gain:g}％（0は無効）',*notes,'相談：保有継続・利益保護・撤退条件について教えてください。'])
+    st.caption('終値判定は日中の逆指値注文ではありません。急落・窓開けで損失が拡大することがあります。手数料、税金、配当は含めません。過去の最高終値は取得した購入日以降のみを使用します。設定はこのセッション内で保持します。最低撤退価格は指定日から適用しますが、以前の設定履歴は保存しません。利益保護率を変更した場合は購入日からの再試算です。')
+    summary='\n'.join(['【保有株の管理・相談】',f'{symbol}｜{day}｜購入日 {bought}',f'保有判定：{status}／新規購入判定：{choice}',f'株価状態：{trend}｜{trend_reason}',f'最低撤退価格の適用開始日：{stop_date}',f'撤退ラインでの想定損益：{(level-cost)*shares:+.2f}{currency}' if level>0 else '撤退ライン未設定',f'平均購入価格 {cost:.2f}{currency}／保有 {shares}株／終値 {close:.2f}{currency}',f'含み損益 {pnl:+.2f}{currency}／最高終値 {peak_now:.2f}{currency}',f'最低撤退価格 {original_stop:.2f}（0は未設定）／利益保護開始 +{activation:g}％／最高終値から -{trail:g}％',f'現在の撤退判定ライン {level:.2f}{currency}（0は未設定）／許容損失 {max_loss:.2f}{currency}（0は未設定）',f'一部利益確定の検討利益率 {partial_gain:g}％（0は無効）',*notes,'相談：保有継続・利益保護・撤退条件について教えてください。'])
     st.write('保有株の相談文（右上のコピー操作でChatGPTへ）')
     st.code(summary,language=None)
 
