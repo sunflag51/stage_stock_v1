@@ -12,7 +12,7 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第3版：既存売買・保有管理と米国11セクター局面診断")
+    st.caption("統合第4版：既存売買・保有管理と米国11セクター局面診断")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -385,8 +385,8 @@ MACRO_ITEMS={
     'JPY=X':('ドル円','fx'), 'GC=F':('金先物','future'), 'CL=F':('原油先物','future')}
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def macro_download(day):
+@st.cache_data(ttl=900, show_spinner=False)
+def macro_download(day, snapshot_key=None):
     import yfinance as yf
     tickers=list(MACRO_ITEMS)
     args=dict(start=day-timedelta(days=120),end=day+timedelta(days=1),interval='1d',auto_adjust=True,progress=False,timeout=15)
@@ -400,58 +400,167 @@ def macro_download(day):
         except Exception:
             try: data[t]=clean_quotes(yf.download(t,**args,threads=False),t)
             except Exception: pass
-    return data
+    return data, pd.Timestamp(datetime.now(timezone.utc))
 
 
-def macro_rows(data, day, prices):
+def macro_cutoff(day, kind, now, mode):
+    """Daily date labels are not timestamps. Do not treat non-stock bars as equity-close quotes."""
+    day=pd.Timestamp(day).date()
+    local=now.tz_convert('America/New_York')
+    today=local.date(); prior=today-timedelta(days=1)
+    if kind=='etf': return min(day,confirmed_through(now,'SPY'))
+    if mode=='close': return min(day-timedelta(days=1),prior)
+    # Allow today's VIX daily bar only well after the regular session; still not a live quote.
+    if kind=='vix' and local.hour>=17: return min(day,today)
+    # Futures, FX and yields: prior NY calendar day only, due to differing close/label conventions.
+    return min(day,prior)
+
+
+def macro_rows(data, day, prices, now, mode='end'):
     rows=[]; day=pd.Timestamp(day)
     for t,(name,kind) in MACRO_ITEMS.items():
-        # Non-equity daily bars can close after the stock session. Use previous calendar day.
-        cutoff=day if kind=='etf' else day-pd.Timedelta(days=1)
+        cutoff=pd.Timestamp(macro_cutoff(day,kind,now,mode))
         f=data.get(t); q=f.Close.loc[:cutoff].dropna() if f is not None else pd.Series(dtype=float)
-        if kind=='etf': q=q.reindex(prices.index[prices.index<=cutoff])
+        if kind=='etf' and prices is not None: q=q.reindex(prices.index[prices.index<=cutoff])
         valid=len(q)>0 and pd.notna(q.iloc[-1])
         last=q.last_valid_index() if len(q) else None
-        stale=not valid or last is None or (cutoff-last).days>4
+        lag=(cutoff-last).days if last is not None else None
+        stale=not valid or lag is None or lag>4 or (kind=='etf' and prices is not None and last!=day)
         value=float(q.iloc[-1]) if valid else np.nan
         def change(n):
             if stale or len(q)<=n or not q.iloc[-n-1:].notna().all(): return np.nan
             old=float(q.iloc[-n-1]); return value-old if kind in ('yield','vix') else (value/old-1)*100 if old>0 else np.nan
-        rows.append(dict(t=t,name=name,kind=kind,value=value,d1=change(1),d5=change(5),d20=change(20),date=str(last.date()) if last is not None else 'なし',stale=stale))
+        status=('不足・古いデータ' if stale else '同日' if last==day else '前日以前（別日）')
+        rows.append(dict(t=t,name=name,kind=kind,value=value,d1=change(1),d5=change(5),d20=change(20),date=str(last.date()) if last is not None else 'なし',stale=stale,status=status,cutoff=str(cutoff.date())))
     return rows
 
 
-def macro_display(day, prices, ret):
-    st.subheader('市場環境｜先物・VIX・金利（参考）')
-    st.caption('日足の参考情報。先物・VIX・金利・為替は株式引け後の情報混入を避けるため、SPY比較日より前の日付だけを使用します。リアルタイムや寄り前の先物ではありません。')
-    with st.spinner('市場環境データを取得しています…'):
-        data=macro_download(day)
-    rows=macro_rows(data,day,prices)
+def macro_table(rows):
     def fmt(x): return f'{x:+.2f}' if np.isfinite(x) else '不足'
     view=[]; lines=[]
     for r in rows:
         unit='ポイント' if r['kind']=='vix' else '％ポイント' if r['kind']=='yield' else '%'
         val=f'{r["value"]:.2f}'+('%' if r['kind']=='yield' else '') if np.isfinite(r['value']) else '不足'
-        status='不足・古いデータ' if r['stale'] else '参考'
-        view.append([r['name']+' ('+r['t']+')',val,fmt(r['d1']),fmt(r['d5']),fmt(r['d20']),unit,r['date'],status])
-        lines.append(f'{r["name"]} {r["t"]}：{val}／1・5・20本変化 {fmt(r["d1"])}/{fmt(r["d5"])}/{fmt(r["d20"])} {unit}／日付 {r["date"]}／{status}')
-    st.dataframe(pd.DataFrame(view,columns=['指標','値','1本変化','5本変化','20本変化','変化単位','取得日','状態']),hide_index=True,use_container_width=True)
-    v=next(r for r in rows if r['t']=='^VIX'); y=next(r for r in rows if r['t']=='^TNX')
-    msg=[]
-    if not v['stale'] and np.isfinite(v['value']):
-        msg.append('VIX：'+('変動拡大に強い注意' if v['value']>=30 else '変動に注意' if v['value']>=20 else '比較的低い変動予想')+'（独自の目安。上昇・下落方向は予測しません）')
-    else: msg.append('VIX：判定保留')
-    if np.isfinite(y['d5']): msg.append(f'10年金利：5本で{y["d5"]:+.2f}％ポイント。金利上昇は不動産・公益等の負担になる場合がありますが、因果関係は断定できません。')
-    else: msg.append('10年金利：変化判定保留')
-    rsp=next(r for r in rows if r['t']=='RSP'); spy=ret[20].SPY.iloc[-1]
-    if np.isfinite(rsp['d20']) and np.isfinite(spy) and rsp['date']==str(day):
-        # day is a datetime.date in the caller; both ETF series share SPY sessions.
-        gap=((1+rsp['d20']/100)/(1+spy/100)-1)*100
-        msg.append(f'RSP対SPY 20日RS {gap:+.2f}%：'+('均等加重が優勢（幅広い銘柄の強さの参考）' if gap>0 else '均等加重の優位性なし'))
-    else: msg.append('RSP対SPY：判定保留')
-    for m in msg: st.write(m)
-    st.caption('先物は限月切替の影響を受けます。各指標の本数・日付は異なる場合があります。無料データは遅延・欠損があります。経済指標発表日程・2年金利は未対応。売買条件には反映しません。')
-    return ['【市場環境・参考】',*lines,*msg,'非株式指標はSPY比較日より前の日足。先物は限月切替の影響あり。']
+        view.append([r['name']+' ('+r['t']+')',val,fmt(r['d1']),fmt(r['d5']),fmt(r['d20']),unit,r['date'],r['cutoff'],r['status']])
+        lines.append(f'{r["name"]} {r["t"]}：{val}／1・5・20本変化 {fmt(r["d1"])}/{fmt(r["d5"])}/{fmt(r["d20"])} {unit}／データ日 {r["date"]}／上限 {r["cutoff"]}／{r["status"]}')
+    st.dataframe(pd.DataFrame(view,columns=['指標','値','1本変化','5本変化','20本変化','変化単位','データ日','使用上限日','状態']),hide_index=True,use_container_width=True)
+    return lines
+
+
+def macro_display(day, prices, ret, now):
+    st.subheader('市場環境｜日付を分けて確認')
+    st.caption('Yahoo Financeの日足。リアルタイムではありません。日末参考値は株式引け後に確定した値を含むため、引け時点の売買検証には使えません。')
+    with st.spinner('市場環境データを取得しています…'):
+        data,fetched=macro_download(day, tuple(macro_cutoff(day,k,now,'end') for k in ('etf','vix','future')))
+    rows=macro_rows(data,day,prices,now,'end')
+    strict=macro_rows(data,day,prices,now,'close')
+    st.markdown('**A：分析日の日末参考（総合診断に使用）**')
+    st.caption(f'分析対象 {day} ／ 取得処理時刻（日本時間）{fetched.tz_convert("Asia/Tokyo"):%Y-%m-%d %H:%M} ／ キャッシュ最大15分。取得処理時刻は相場の配信時刻ではありません。')
+    lines=macro_table(rows)
+    with st.expander('B：株式引け時点を想定した保守的な参考値'):
+        st.caption('株式以外は前日以前のみ。実際の引け時刻のスナップショットではなく、将来情報を避けるための近似です。')
+        strict_lines=macro_table(strict)
+    with st.expander('C：現在取得できる最新の日足（過去の診断には使用しない）'):
+        st.caption('選択した分析日とは独立した参考情報。過去の診断や相談文の判定には反映しません。')
+        if st.checkbox('現在の最新日足を表示する',value=False,key='macro_latest'):
+            latest_day=now.tz_convert('America/New_York').date()
+            with st.spinner('最新の参考日足を取得しています…'):
+                latest_data,latest_fetched=macro_download(latest_day, tuple(macro_cutoff(latest_day,k,now,'end') for k in ('etf','vix','future')))
+            latest=macro_rows(latest_data,latest_day,None,now,'end')
+            st.caption(f'取得処理時刻（日本時間）{latest_fetched.tz_convert("Asia/Tokyo"):%Y-%m-%d %H:%M}。各指標のデータ日を確認してください。')
+            macro_table(latest)
+    st.caption('先物は限月切替の影響あり。FX・先物・金利は米国暦の前日まで、VIXは米国17時以降に当日日足を許可。配信元の日付と確定時刻は同義ではありません。欠損・遅延あり。2年金利・経済イベントは未対応。')
+    return rows, ['【市場環境A：分析日の日末参考】',*lines,'【市場環境B：株式引け時点を想定した保守的な参考】',*strict_lines,'日末参考には株式引け後に確定した値を含む場合あり。最新別表示は診断対象外。']
+
+
+def market_diagnosis(prices, ret, metrics, table, rows):
+    """Pure function. Always 5/20 SPY sessions, independent of ranking selector."""
+    day=str(prices.index[-1].date()); q=prices.SPY
+    a=float(ret[5].SPY.iloc[-1]); b=float(ret[20].SPY.iloc[-1]); close=float(q.iloc[-1]); ma50=float(q.rolling(50).mean().iloc[-1]); ma200=float(q.rolling(200).mean().iloc[-1])
+    fmt=lambda x: f'{x:+.2f}%' if np.isfinite(x) else '不足'
+    px=lambda x: f'{x:.2f}' if np.isfinite(x) else '不足'
+    vals={r['t']:r for r in rows}
+    def val(t,k):
+        r=vals.get(t,{})
+        return r.get(k,np.nan) if not r.get('stale',True) else np.nan
+    vix=val('^VIX','value') if vals.get('^VIX',{}).get('date')==day else np.nan
+    good=[t for t,v in metrics.items() if table.loc[t,'局面']!='判定保留' and all(np.isfinite(v[k]) for k in ('ret20','rs20','cmf','delta'))]
+    up=[t for t in good if metrics[t]['ret20']>0]; strong=[t for t in good if metrics[t]['rs20']>0]; both=[t for t in up if t in strong and metrics[t]['cmf']>.05]
+    if not all(np.isfinite(x) for x in (a,b,close,ma50,ma200)):
+        state='市場判定保留：SPYの履歴不足'
+    elif b<0 and a>0: state='市場下落後の短期反発・回復確認待ち'
+    elif b<0: state='市場下落・警戒継続'
+    elif a>0 and b>0 and close>=ma50 and close>=ma200: state='市場上昇維持候補'
+    else: state='市場の方向確認待ち'
+    vol='同日VIX不足・判定保留' if not np.isfinite(vix) else ('強い変動警戒' if vix>=30 else '変動に注意' if vix>=20 else '比較的低い変動予想')+f'（{vix:.2f}）'
+    rsp=val('RSP','d20'); gap=((1+rsp/100)/(1+b/100)-1)*100 if np.isfinite(rsp) and np.isfinite(b) and b>-100 and vals.get('RSP',{}).get('date')==day else np.nan
+    market=[f'SPY：5日 {fmt(a)}／20日 {fmt(b)}／終値 {px(close)}ドル／50日線 {px(ma50)}・200日線 {px(ma200)}ドル',f'VIX：{vol}。変動の予想であり方向の予測ではありません。',f'20日比較：株価上昇 {len(up)}/{len(good)}、市場より強い {len(strong)}/{len(good)}、株価・RS・買い圧力一致 {len(both)}/{len(good)}（全11のうち診断可能 {len(good)}）',f'RSP対SPY 20日RS：{fmt(gap)}。'+('均等加重が相対優位。' if gap>0 else '均等加重の相対優位なし。' if np.isfinite(gap) else '比較保留。')]
+    etfs=[t for t in ('QQQ','DIA','IWM','RSP') if vals.get(t,{}).get('date')==day and np.isfinite(val(t,'d5'))]
+    if etfs: market.append(f'主要4ETFの5日上昇：{sum(val(t,"d5")>0 for t in etfs)}/{len(etfs)}（比較可能 {len(etfs)}/4）。短期反発の広がりの参考。')
+    else: market.append('主要4ETFの5日上昇：判定保留')
+    for t,desc in [('QQQ','成長株'),('IWM','小型株'),('DIA','ダウ'),('ES=F','S&P500先物'),('NQ=F','NASDAQ100先物'),('GC=F','金先物'),('CL=F','原油先物'),('JPY=X','ドル円')]:
+        r=vals.get(t,{})
+        if np.isfinite(val(t,'d20')): market.append(f'{desc}：5本 {fmt(val(t,"d5"))}／20本 {fmt(val(t,"d20"))}／データ日 {r["date"]}（参考）')
+    y=val('^TNX','d5')
+    if np.isfinite(y): market.append(f'10年金利：5本 {y:+.2f}％ポイント／{vals["^TNX"]["date"]}。'+('低下は不動産・公益の支えになる場合があります。' if y<0 else '上昇は不動産・公益の負担になる場合があります。' if y>0 else '横ばい。')+'因果は断定できません。')
+    else: market.append('10年金利：判定保留')
+    market_next=[f'SPY：5日・20日騰落率がともにプラス、50日線 {px(ma50)}・200日線 {px(ma200)}ドル以上を回復・維持するか（線は日々変化）。', 'VIX：同日の値を確認。20未満への低下は変動警戒緩和の参考（底打ちを保証しない）。','市場の広がり：上昇セクター数・RSP対SPY・小型株の改善を継続確認。']
+    groups=[('上昇を維持している候補',('上昇加速型','上昇継続型')),('回復を観察する候補',('初期回復型',)),('反発の裏付けを待つ候補',('一時反発型',)),('上昇の鈍化・方向確認',('上昇鈍化型','方向確認待ち')),('下落への警戒',('長期支持あり・短期急落型','下落継続型')),('データ不足',('判定保留',))]
+    cards=[]
+    for title,phases in groups:
+        selected=[t for t in metrics if table.loc[t,'局面'] in phases]
+        selected.sort(key=lambda t: metrics[t]['rs20'] if np.isfinite(metrics[t]['rs20']) else -np.inf,reverse=True)
+        entries=[]
+        for t in selected:
+            v=metrics[t]; row=table.loc[t]; phase=row['局面']; missing=[]
+            if phase=='判定保留': missing=['データを再取得']
+            else:
+                for k,n in [('ma20','20日線'),('ma50','50日線')]:
+                    if v['close']<v[k]: missing.append(f'{n} {v[k]:.2f}ドル以上（あと{v[k]-v["close"]:.2f}ドル、現在値比{(v[k]/v["close"]-1)*100:.2f}%）')
+                if v['ret20']<=0: missing.append(f'20日株価 {fmt(v["ret20"])} → 0%超')
+                if v['rs20']<=0: missing.append(f'20日RS {fmt(v["rs20"])} → 0%超')
+                if v['gap']<0: missing.append(f'RS平均乖離 {fmt(v["gap"])} → 0%以上')
+                if v['ret5']<=0: missing.append(f'5日株価 {fmt(v["ret5"])} → 0%超')
+                if v['cmf']<-.05: missing.append(f'CMF {v["cmf"]:+.3f} → −0.05以上')
+                if v['delta']<=-1: missing.append(f'RS勢い {v["delta"]:+.2f}pt → −1pt超')
+                if v['above4']!=1: missing.append('直近4確定週の各終値が各週30週線を超える')
+                if v['w4']<=0: missing.append(f'30週線4週前比 {fmt(v["w4"])} → 0%超')
+                if v['w1']<-.1: missing.append(f'30週線前週比 {fmt(v["w1"])} → −0.1%以上')
+                if v['longrs']<=0: missing.append(f'長期RS {fmt(v["longrs"])} → 0%超')
+                if phase in ('上昇継続型','上昇加速型'):
+                    if v['cmf']<=.05: missing.append(f'加速の参考：CMF {v["cmf"]:+.3f} → +0.05超')
+                    if v['cmf_delta']<=0: missing.append(f'加速の参考：CMF5日前差 {v["cmf_delta"]:+.3f} → 0超')
+                    if v['delta']<1: missing.append(f'加速の参考：RS勢い {v["delta"]:+.2f}pt → +1pt以上')
+            entries.append(dict(t=t,name=SECTORS[t],phase=phase,reason=row['局面理由'],next=row['次の条件'],numbers=f'20日株価 {fmt(v["ret20"])}／RS {fmt(v["rs20"])}／CMF {v["cmf"]:+.3f}／RS勢い {v["delta"]:+.2f}pt'.replace('nan','不足'),missing=missing))
+        cards.append((title,entries))
+    return dict(state=state,vol=vol,market=market,market_next=market_next,cards=cards,count=len(good),day=day)
+
+
+def integrated_market_display(result):
+    st.subheader('⑥ 初心者向け統合診断｜今の状況・理由・次に見る条件')
+    st.caption(f'{result["day"]} 時点／固定5日・20日と確定週足の参考診断。ランキングの期間を変えても診断は変わりません。')
+    if result['count']<11: st.warning('局面診断が11業種そろっていません。全体の傾向は暫定です。')
+    st.markdown('**市場全体：'+result['state']+'**')
+    st.write('変動リスク：'+result['vol'])
+    for x in result['market']: st.write(x)
+    st.markdown('**市場全体で次に確認すること**')
+    for x in result['market_next']: st.write('・'+x)
+    lines=['【初心者向け統合診断】',result['day'],result['state'],*result['market'],*result['market_next']]
+    st.markdown('**セクターごとの観察方針（購入順位ではありません）**')
+    for title,entries in result['cards']:
+        summary='、'.join(x['t']+' '+x['name'] for x in entries) or '該当なし'
+        st.markdown('**'+title+'：** '+summary)
+        lines.append(title+'：'+summary)
+        for e in entries:
+            with st.expander(e['t']+' '+e['name']+'｜'+e['phase'],expanded=title in ('上昇を維持している候補','回復を観察する候補')):
+                st.write(e['numbers']); st.write('理由：'+e['reason']); st.write('次に確認：'+e['next'])
+                if e['missing']:
+                    st.write('現在不足している条件・加速の参考：')
+                    for m in e['missing']: st.write('・'+m)
+                else: st.write('表示中の条件を維持できるか観察。')
+            lines.append(f'{e["t"]} {e["name"]}｜{e["phase"]}｜{e["numbers"]}｜理由 {e["reason"]}｜次 {e["next"]}｜具体条件 '+('／'.join(e['missing']) or '維持を観察'))
+    st.info('底打ち・セリングクライマックスは未判定。資金流入額は未計測。購入前には売買計画画面でステージ・押し目・反発・許容損失を別途確認してください。')
+    return lines+['底打ち・セリングクライマックスは未判定。購入・撤退条件には反映しない。']
 
 
 def sector_dashboard(anchor, now):
@@ -548,23 +657,18 @@ def sector_dashboard(anchor, now):
             focus=st.selectbox('RSラインと20日移動平均線を見るセクター',chosen,key='sector_focus')
             st.line_chart(pd.DataFrame({'RS（対SPY）':scaled[focus],'RS20日平均':ma[focus],'基準100':100.0}).loc[plot.index])
             st.caption('RSが上向き＝SPYより強くなる方向。100は表示開始時の相対強度であり、移動平均との比較は過去20営業日を使用。')
-    macro_lines=macro_display(day,prices,ret) if st.checkbox('市場環境も取得・表示する',value=True,key='sector_macro') else ['市場環境：表示オフ']
-    st.subheader('⑥ 初心者向けまとめ・相談')
-    if count<11 or not np.isfinite(market_return):
-        st.warning('一部データ不足。市場全体のセクター選好についての結論は保留してください。')
-    if np.isfinite(market_return) and market_return<0:
-        st.write('市場は選択期間で下落。市場より強くても値下がりしている業種と、実際に上昇している業種を区別してください。')
-    elif np.isfinite(market_return): st.write('市場は選択期間で横ばい以上。市場を上回っている業種を確認してください。')
-    st.write('**上昇継続・加速の調査候補：** '+names(table[table['局面'].isin(['上昇継続型','上昇加速型'])]))
-    st.write('**回復を観察する候補：** '+names(table[table['局面'].isin(['初期回復型','一時反発型'])]))
-    st.write('選択期間で株価上昇・RSプラスの候補：'+names(pos)+'。既存の売買計画画面でステージ・押し目・反発・損失額を別途確認してください。')
-    st.caption('この比較はセリングクライマックスや底打ちを判定しません。個別株の売買条件・保有判定は変更しません。')
+    if st.checkbox('市場環境も取得・表示する',value=True,key='sector_macro'):
+        macro_data,macro_lines=macro_display(day,prices,ret,now)
+    else:
+        macro_data,macro_lines=[],['市場環境：表示オフ']
+    summary_lines=integrated_market_display(market_diagnosis(prices,ret,metrics,table,macro_data))
+    st.markdown('**ChatGPTへの相談文（コピー）**')
     lines=[f'【米国11セクター比較・相談】 選択日 {anchor}／SPY最終日 {day}／{period}営業日／比較可能 {count}/11',f'SPY {market_return:+.2f}%' if np.isfinite(market_return) else 'SPY不足','株価上昇かつ市場より強い：'+names(pos),'市場より強いが株価上昇なし：'+names(defensive),'市場より弱い：'+names(weak),'買い圧力も一致：'+names(pressure), 'RS勢い改善：'+names(improving),'RS勢い悪化：'+names(worsening),'RS勢いほぼ横ばい：'+names(flat),notice,*macro_lines]
     for t,row in table.iterrows():
         lines.append(f'{t} {row["業種"]}｜株価 {row["株価変化"]:+.2f}%｜RS {row["RS変化"]:+.2f}%｜5日前比 {row["RS勢い変化"]:+.2f}pt（{row["RS勢い判定"]}）｜CMF {row.CMF20:+.3f}（{row["CMF判定"]}）｜{row["状態"]}｜データ日 {row["データ最終日"]}'.replace('nan','不足'))
         v=metrics[t]
         lines.append(f'  局面：{row["局面"]}｜理由：{row["局面理由"]}｜次：{row["次の条件"]}｜確定週 {v["week"]}｜終値 {v["close"]:.2f}｜20/50/200日線 {v["ma20"]:.2f}/{v["ma50"]:.2f}/{v["ma200"]:.2f}｜30週線 {v["wma"]:.2f}｜直近4確定週が30週線超 {"成立" if v["above4"]==1 else "未成立" if v["above4"]==0 else "不足"}｜前週比 {v["w1"]:+.2f}%｜4週前比 {v["w4"]:+.2f}%｜5日株価 {v["ret5"]:+.2f}%｜20日株価 {v["ret20"]:+.2f}%｜20日RS {v["rs20"]:+.2f}%｜RS平均乖離 {v["gap"]:+.2f}%｜RS勢い {v["delta"]:+.2f}pt｜長期RS {v["longrs"]:+.2f}%｜CMF5日前差 {v["cmf_delta"]:+.3f}'.replace('nan','不足'))
-    st.code('\n'.join(lines+['相談：市場の強弱とセクターの変化を解説してください。']),language=None)
+    st.code('\n'.join(lines+summary_lines+['相談：市場の強弱とセクターの変化を解説してください。']),language=None)
 
 
 if page=="米国11セクター比較":
