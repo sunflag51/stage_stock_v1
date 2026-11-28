@@ -1068,6 +1068,43 @@ def holding_trend(raw, day, rs_weak, cmf_value):
     return '方向確認待ち', '上昇維持と押し目の条件がそろっていません。'
 
 
+def holding_checklist(raw, day, rs_now, rs_avg, cmf_value, level, currency):
+    """Same thresholds as holding_trend and holding_section; no future bars."""
+    raw = raw.loc[:pd.Timestamp(day)]
+    close = float(raw.Close.iloc[-1])
+    m20 = raw.Close.rolling(20).mean()
+    m50 = raw.Close.rolling(50).mean()
+    m30 = raw.Close.resample('W-FRI').last().loc[:pd.Timestamp(day)].rolling(30).mean()
+    rows = []
+    def add(name, value, threshold, ok, recovery, warning):
+        rows.append({'項目':name,'現在':value,'基準':threshold,'判定':'データ不足' if ok is None else '良好' if ok else '警戒', '改善・維持条件':recovery,'悪化条件':warning})
+    def at(series, offset=1):
+        return float(series.iloc[-offset]) if len(series)>=offset else np.nan
+    def price_line(name, value):
+        valid = np.isfinite(value) and value>0
+        add(name, f'終値 {close:,.2f}{currency}', f'{value:,.2f}{currency}' if valid else '不明', close>=value if valid else None,
+            f'終値が {value:,.2f}{currency} 以上（現在の線を固定した参考値）' if valid else 'データ取得後に判定',
+            f'終値が {value:,.2f}{currency} 未満' if valid else '不明')
+    def slope(name, value, previous, strict=False):
+        valid = np.isfinite(value) and np.isfinite(previous) and previous>0
+        ok = (value>previous if strict else value>=previous) if valid else None
+        add(name, f'{value:,.2f}{currency}（{(value/previous-1)*100:+.2f}％）' if valid else '不明', f'比較値 {previous:,.2f}{currency}' if valid else '不明',ok,
+            f'移動平均が比較値 {previous:,.2f}{currency}'+(' 超' if strict else ' 以上') if valid else 'データ取得後に判定',
+            '移動平均が比較値以下' if strict else '移動平均が比較値未満')
+    price_line('20日線（短期）',at(m20)); price_line('50日線（中期）',at(m50)); price_line('30週線（長期）',at(m30))
+    slope('20日線の向き（5営業日前比）',at(m20),at(m20,6),True)
+    slope('50日線の向き（5営業日前比・参考）',at(m50),at(m50,6))
+    slope('30週線の向き（前週比）',at(m30),at(m30,2))
+    valid=np.isfinite(rs_now) and np.isfinite(rs_avg) and rs_avg>0
+    add('RS（市場との相対強度）',f'{rs_now:.2f}（平均比 {(rs_now/rs_avg-1)*100:+.2f}％）' if valid else '不明',f'20日平均 {rs_avg:.2f}' if valid else '不明',rs_now>=rs_avg if valid else None,'RSが20日平均以上','RSが20日平均未満')
+    add('CMF20（売買圧力）',f'{cmf_value:+.3f}' if np.isfinite(cmf_value) else '不明','−0.05',cmf_value>=-.05 if np.isfinite(cmf_value) else None,'−0.05以上で売り圧力警戒を解除（+0.05超は買い圧力優勢）','−0.05未満')
+    if level>0:
+        add('設定した撤退ライン',f'{close:,.2f}{currency}',f'{level:,.2f}{currency}',close>level,f'終値が {level:,.2f}{currency} 超',f'終値が {level:,.2f}{currency} 以下で撤退条件成立')
+    else:
+        add('設定した撤退ライン',f'{close:,.2f}{currency}','未設定',None,'撤退価格または許容損失を設定','判定不能')
+    return rows
+
+
 def holding_section():
     st.divider()
     st.header('保有株の管理｜利益を守る・撤退を判断する')
@@ -1134,8 +1171,44 @@ def holding_section():
         status='撤退価格未設定・保有判断保留'; st.warning(status)
     elif notes or '警戒' in trend or '注意' in trend:
         status='保有中の警戒・利益保護を再確認'; st.warning(status)
+    elif '判定保留' in trend or rs_weak is None or not np.isfinite(cmf_value):
+        status='保有判断保留・指標データ不足'; st.warning(status)
+    elif trend=='方向確認待ち':
+        status='保有中の方向確認待ち'; st.warning(status)
     else:
         status='保有継続候補（設定した撤退条件は未成立）'; st.info(status)
+    rs_now = rs_avg = np.nan
+    if len(pairs) and pairs.index[-1]==d.index[-1]:
+        rs_now=float(pairs.iloc[-1].rs); rs_avg=float(pairs.iloc[-1].rs_ma20)
+    checks=holding_checklist(raw,day,rs_now,rs_avg,cmf_value,level,currency)
+    # Separate actual status triggers from supplementary trend observations.
+    triggers = {'20日線（短期）','50日線（中期）','30週線（長期）','30週線の向き（前週比）','RS（市場との相対強度）','CMF20（売買圧力）'}
+    warnings_now=[x for x in checks if x['項目'] in triggers and x['判定']=='警戒']
+    st.subheader('なぜ警戒？ 何が改善すればよい？')
+    if warnings_now:
+        for x in warnings_now:
+            st.warning(f"{x['項目']}：{x['現在']} ／ 基準 {x['基準']}")
+            st.write('改善条件：'+x['改善・維持条件'])
+    else:
+        st.write('取得済みの警戒条件には該当していません。')
+    for x in checks:
+        if x['判定']=='データ不足': st.caption(x['項目']+'：未確認（良好とは判断しません）')
+    if breached.any(): st.warning('過去の撤退条件成立履歴は指標が改善しても消えません。保有計画の再確認が必要です。')
+    if level<=0: st.warning('撤退価格が未設定のため保有継続判定は保留です。')
+    st.write('保有継続候補の条件：設定した撤退ラインより終値が上にあり、過去の撤退条件成立履歴がなく、上記の警戒条件に該当せず、必要な指標が取得でき、20日線が上向きであること。')
+    st.write('悪化の目安と実際の撤退条件は別です。移動平均やRSの悪化だけでは自動撤退になりません。')
+    if level>0:
+        st.write(f'実際の撤退条件：終値が {level:,.4f}{currency} 以下。現在との差 {close-level:+,.4f}{currency}（終値比 {(close-level)/close*100:+.2f}％）。')
+    else: st.write('実際の撤退条件：未設定。')
+    st.caption('各移動平均・RS平均は次の取引日以降に変化します。表示した基準は分析日時点の値で、翌日の確定価格ではありません。50日線の向きは単独では警戒条件ではなく、株価が中長期線を割る場合の参考です。20日線の向きは押し目・上昇維持の分類に使用します。')
+    for x in checks:
+        with st.expander(f"{x['項目']}｜{x['判定']}"):
+            st.write(f"現在：{x['現在']} ／ 基準：{x['基準']}")
+            st.write('改善・維持：'+x['改善・維持条件'])
+            st.write('悪化：'+x['悪化条件'])
+    if '崩れ' in trend:
+        st.warning('崩れの警戒：終値が30週線を下回り、30週線が下向き、または終値が50日線・30週線を下回り50日線が下向きです。')
+    check_report=[f"{x['項目']}：{x['判定']}｜現在 {x['現在']}｜基準 {x['基準']}｜改善・維持 {x['改善・維持条件']}｜悪化 {x['悪化条件']}" for x in checks]
     st.subheader('初心者向け・保有株の総合診断')
     st.markdown(f'**株価の状態：{trend}**')
     st.write(trend_reason)
@@ -1196,7 +1269,7 @@ def holding_section():
     for note in notes: st.warning(note)
     if not notes: st.caption('取得できた警戒指標には該当なし。データ不足の指標は判定できません。')
     st.caption('終値判定は日中の逆指値注文ではありません。急落・窓開けで損失が拡大することがあります。手数料、税金、配当は含めません。過去の最高終値は取得した購入日以降のみを使用します。設定はこのセッション内で保持します。最低撤退価格は指定日から適用しますが、以前の設定履歴は保存しません。利益保護率を変更した場合は購入日からの再試算です。')
-    summary='\n'.join(['【保有株の管理・相談】',f'{symbol}｜{day}｜購入日 {bought}',f'保有判定：{status}／新規購入判定：{choice}',f'株価状態：{trend}｜{trend_reason}',f'最低撤退価格の適用開始日：{stop_date}',f'撤退ラインでの想定損益：{(level-cost)*shares:+.2f}{currency}' if level>0 else '撤退ライン未設定',f'平均購入価格 {cost:.2f}{currency}／保有 {shares}株／終値 {close:.2f}{currency}',f'含み損益 {pnl:+.2f}{currency}／最高終値 {peak_now:.2f}{currency}',f'最低撤退価格 {original_stop:.2f}（0は未設定）／利益保護開始 +{activation:g}％／最高終値から -{trail:g}％',f'現在の撤退判定ライン {level:.2f}{currency}（0は未設定）／許容損失 {max_loss:.2f}{currency}（0は未設定）',f'一部利益確定の検討利益率 {partial_gain:g}％（0は無効）',*notes,'相談：保有継続・利益保護・撤退条件について教えてください。'])
+    summary='\n'.join(['【保有株の管理・相談】',f'{symbol}｜{day}｜購入日 {bought}',f'保有判定：{status}／新規購入判定：{choice}',f'株価状態：{trend}｜{trend_reason}',f'最低撤退価格の適用開始日：{stop_date}',f'撤退ラインでの想定損益：{(level-cost)*shares:+.2f}{currency}' if level>0 else '撤退ライン未設定',f'平均購入価格 {cost:.2f}{currency}／保有 {shares}株／終値 {close:.2f}{currency}',f'含み損益 {pnl:+.2f}{currency}／最高終値 {peak_now:.2f}{currency}',f'最低撤退価格 {original_stop:.2f}（0は未設定）／利益保護開始 +{activation:g}％／最高終値から -{trail:g}％',f'現在の撤退判定ライン {level:.2f}{currency}（0は未設定）／許容損失 {max_loss:.2f}{currency}（0は未設定）',f'一部利益確定の検討利益率 {partial_gain:g}％（0は無効）',*notes,'【警戒の根拠・改善条件・撤退条件】',*check_report,'相談：保有継続・利益保護・撤退条件について教えてください。'])
     st.write('保有株の相談文（右上のコピー操作でChatGPTへ）')
     st.code(summary,language=None)
 
