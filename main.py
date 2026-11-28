@@ -9,12 +9,14 @@ import streamlit as st
 from engine import indicators,evaluate,size
 
 st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layout="wide")
-st.title("第2ステージの売買計画")
-st.caption("改訂版：確定週足統一・上昇継続判定・保有警戒の段階化")
-market=st.sidebar.radio("市場",["米国株","日本株"])
+page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
+if page=="売買計画・保有株管理":
+    st.title("第2ステージの売買計画")
+    st.caption("統合第1版：既存売買・保有管理と米国11セクター比較")
+market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
-symbol=st.sidebar.text_input("銘柄", "NVDA" if us else "7203",key=market).strip().upper()
+symbol=st.sidebar.text_input("銘柄", "NVDA" if us else "7203",key=market).strip().upper() if page=="売買計画・保有株管理" else "SPY"
 symbol=unicodedata.normalize("NFKC",symbol)
 if not symbol: st.stop()
 if not us and "." not in symbol: symbol+=".T"
@@ -71,6 +73,233 @@ def load(ticker, anchor, through):
         raw = yf.Ticker(ticker).history(**dates, timeout=12, raise_errors=True)
         return clean_quotes(raw, ticker).loc[:pd.Timestamp(through)]
 
+
+# ---------- 米国11セクター：独立した比較画面 ----------
+SECTORS = {
+    'XLB':'素材', 'XLC':'通信サービス', 'XLE':'エネルギー', 'XLF':'金融',
+    'XLI':'資本財', 'XLK':'情報技術', 'XLP':'生活必需品', 'XLRE':'不動産',
+    'XLU':'公益事業', 'XLV':'ヘルスケア', 'XLY':'一般消費財',
+}
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def sector_download(as_of):
+    import yfinance as yf
+    tickers = ['SPY', *SECTORS]
+    args = dict(start=as_of-timedelta(days=420), end=as_of+timedelta(days=1),
+                interval='1d', auto_adjust=True, progress=False, timeout=15)
+    data, errors = {}, {}
+    try:
+        batch = yf.download(tickers, **args, threads=True, group_by='ticker')
+    except Exception:
+        batch = None
+    for ticker in tickers:
+        try:
+            if batch is None or not isinstance(batch.columns, pd.MultiIndex) or not any(ticker in batch.columns.get_level_values(i) for i in range(batch.columns.nlevels)):
+                raise ValueError('一括取得に銘柄別列がありません')
+            data[ticker] = clean_quotes(batch, ticker).loc[:pd.Timestamp(as_of)]
+            if data[ticker].empty: raise ValueError('日足なし')
+        except Exception:
+            try:
+                single = yf.download(ticker, **args, threads=False)
+                data[ticker] = clean_quotes(single, ticker).loc[:pd.Timestamp(as_of)]
+                if data[ticker].empty: raise ValueError('日足なし')
+            except Exception as exc:
+                data.pop(ticker, None)
+                errors[ticker] = str(exc)
+    return data, errors
+
+
+def sector_cmf(frame):
+    vol = frame.Volume.where(frame.Volume > 0)
+    span = frame.High - frame.Low
+    m = ((2*frame.Close-frame.High-frame.Low)/span.where(span>0)).where(span!=0,0)
+    m = m.where(span>=0).clip(-1,1)
+    return (m*vol).rolling(20,min_periods=20).sum()/vol.rolling(20,min_periods=20).sum()
+
+
+def sector_state(a, r):
+    if not np.isfinite(a) or not np.isfinite(r): return '判定保留'
+    if r>0: return '株価上昇・市場より強い' if a>0 else '市場より強いが株価は上昇せず'
+    if r<0: return '株価上昇・市場より弱い' if a>0 else '株価上昇なし・市場より弱い'
+    return '市場並み（相対変化ゼロ）'
+
+
+def sector_calculate(data, as_of, period):
+    """All comparisons use SPY sessions; never forward-fill missing prices."""
+    bench = data['SPY'].loc[:pd.Timestamp(as_of)].Close.dropna().sort_index()
+    dates = bench.index
+    prices = pd.DataFrame({'SPY':bench},index=dates)
+    for t in SECTORS:
+        if t in data:
+            prices[t] = data[t].loc[:pd.Timestamp(as_of)].Close.reindex(dates)
+        else: prices[t] = np.nan
+    prices = prices.where(prices>0)
+    rs = prices.div(prices.SPY,axis=0)
+    # Require every session in the return window (not just endpoints).
+    def changes(x,n):
+        return (x/x.shift(n)-1).mul(100).where(x.rolling(n+1,min_periods=n+1).count()==n+1)
+    ret = {n:changes(prices,n) for n in (5,20,60)}
+    rel = {n:changes(rs,n) for n in (5,20,60)}
+    rel_now = rel[period]
+    rsma = rs.rolling(20,min_periods=20).mean()
+    gap = (rs/rsma-1)*100
+    momentum = (rel_now-rel_now.shift(5)).where(rs.rolling(period+6,min_periods=period+6).count()==period+6)
+    rows=[]
+    for t, name in SECTORS.items():
+        f=data.get(t)
+        c=sector_cmf(f.reindex(dates)).iloc[-1] if f is not None and len(dates) else np.nan
+        a=ret[period][t].iloc[-1]; r=rel_now[t].iloc[-1]; m=momentum[t].iloc[-1]
+        last=f.loc[:pd.Timestamp(as_of)].index.max() if f is not None else pd.NaT
+        rows.append({'ETF':t,'業種':name,'株価変化':a,'RS変化':r,'RS勢い変化':m,
+                     'RS平均乖離':gap[t].iloc[-1], 'CMF20':c,
+                     '5日RS':rel[5][t].iloc[-1], '20日RS':rel[20][t].iloc[-1], '60日RS':rel[60][t].iloc[-1],
+                     '状態':sector_state(a,r),'データ最終日':str(last.date()) if pd.notna(last) else 'なし'})
+    table=pd.DataFrame(rows).set_index('ETF').sort_values('RS変化',ascending=False,na_position='last')
+    # Only full-universe days qualify for official rank; otherwise show provisional ordering.
+    vals=rel_now[list(SECTORS)]
+    ranks=vals.rank(axis=1,ascending=False,method='min').where(vals.notna().all(axis=1),axis=0)
+    return prices,rs,ret,rel,table,ranks
+
+
+def sector_svg(fig, height):
+    # Responsive, white-background static SVG; no added chart dependencies.
+    embed_html('<html><body style="margin:0;background:white;font-family:Arial,sans-serif">'+fig+'</body></html>',height=height,scrolling=False)
+
+
+def sector_bars(table, market_return, period):
+    from html import escape
+    ordered=table.index.tolist(); height=65+len(ordered)*38
+    valid=table[['株価変化','RS変化']].to_numpy(dtype=float)
+    finite=np.abs(valid[np.isfinite(valid)])
+    bound=max(1.,float(finite.max()) if finite.size else 1.)
+    # labels are in a separate column; bars centred at x=225, +/-100 pixels.
+    parts=[f'<svg viewBox="0 0 360 {height}" width="100%" height="{height}" xmlns="http://www.w3.org/2000/svg" style="max-width:650px;display:block;margin:auto;color:#111">',
+           '<rect x="5" y="5" width="9" height="9" fill="#64748b"/><text x="18" y="14" font-size="10">株価騰落率</text><rect x="102" y="5" width="9" height="9" fill="#dc2626"/><text x="115" y="14" font-size="10">RSプラス</text><rect x="194" y="5" width="9" height="9" fill="#168568"/><text x="207" y="14" font-size="10">RSマイナス</text>',
+           f'<text x="5" y="31" font-size="10">SPY {market_return:+.2f}% ／ {period}営業日</text>' if np.isfinite(market_return) else '<text x="5" y="31" font-size="10">SPY比較データ不足</text>',
+           f'<line x1="225" y1="40" x2="225" y2="{height-15}" stroke="#9ca3af" stroke-dasharray="3 3"/>']
+    for i,t in enumerate(ordered):
+        row=table.loc[t]; y=45+i*38
+        parts.append(f'<text x="5" y="{y+10}" font-size="12" font-weight="bold">{t}</text><text x="5" y="{y+23}" font-size="10">{escape(row["業種"])}</text>')
+        for j,col in enumerate(('株価変化','RS変化')):
+            v=row[col]; yy=y+j*14
+            if not np.isfinite(v):
+                parts.append(f'<text x="225" y="{yy+10}" font-size="10" fill="#666">不足</text>'); continue
+            w=abs(v)/bound*78; x=225 if v>=0 else 225-w
+            color='#64748b' if j==0 else '#dc2626' if v>0 else '#168568' if v<0 else '#999'
+            parts.append(f'<rect x="{x:.2f}" y="{yy}" width="{max(w,0.5):.2f}" height="10" rx="2" fill="{color}"/><text x="{309 if v>=0 else 141}" y="{yy+9}" font-size="10" text-anchor="{"start" if v>=0 else "end"}" fill="#111">{v:+.2f}%</text>')
+    parts.append('</svg>'); sector_svg(''.join(parts),height+4)
+
+
+def sector_heatmap(ranks, table):
+    from html import escape
+    ranks=ranks.tail(30)
+    if ranks.empty: return
+    palette=['#991b1b','#b91c1c','#dc2626','#ef4444','#fca5a5','#e5e7eb','#a7d8c5','#69b99e','#329b80','#168568','#12634e']
+    # horizontal rows, dates run left to right; each tile is a rank, not flow.
+    x0=60; w=9; height=30+len(table)*22+25
+    parts=[f'<svg viewBox="0 0 340 {height}" width="100%" height="{height}" xmlns="http://www.w3.org/2000/svg" style="display:block;margin:auto;max-width:680px">']
+    for i,t in enumerate(table.index):
+        y=20+i*22
+        parts.append(f'<text x="3" y="{y+13}" font-size="11" fill="#111">{t}</text>')
+        for j,(date,v) in enumerate(ranks[t].items()):
+            color=palette[int(v)-1] if pd.notna(v) else '#f3f4f6'
+            title=f'{date.date()} {t} '+(f'{int(v)}位' if pd.notna(v) else '全11業種の比較不可')
+            parts.append(f'<rect x="{x0+j*w}" y="{y}" width="8" height="17" rx="1" fill="{color}"><title>{escape(title)}</title></rect>')
+    for j in sorted(set([0,len(ranks)//2,len(ranks)-1])):
+        parts.append(f'<text x="{x0+j*w}" y="{height-7}" font-size="9" text-anchor="{"end" if j==len(ranks)-1 else "start"}" fill="#111">{ranks.index[j].strftime("%m/%d")}</text>')
+    parts.append('</svg>'); sector_svg(''.join(parts),height+3)
+
+
+def sector_dashboard(anchor, now):
+    st.title('米国11セクター｜強弱・資金の動き')
+    st.caption('SPYを米国大型株市場の基準として、配当調整済み日足を比較します。実際のETF資金流入額ではありません。')
+    through=min(anchor,confirmed_through(now,'SPY'))
+    period=st.radio('比較期間（営業日）',[5,20,60],index=1,horizontal=True,key='sector_period')
+    if st.button('11セクターのデータを再取得',key='sector_refresh'):
+        sector_download.clear(); st.rerun()
+    with st.spinner('SPYと11セクターを取得しています…'):
+        data,errors=sector_download(through)
+    if 'SPY' not in data or data['SPY'].empty:
+        st.error('SPYが取得できないため比較を中止します。再取得してください。'); return
+    prices,rs,ret,rel,table,ranks=sector_calculate(data,through,period)
+    day=prices.index[-1].date(); market_return=ret[period].SPY.iloc[-1]
+    st.caption(f'選択日 {anchor} ／ 米国日足の取得上限 {through} ／ SPY比較最終日 {day}（キャッシュ最大1時間）')
+    if day!=anchor: st.info('選択日とSPY最終日が異なります。休場・取引中・配信遅延の可能性があります。最新の市場状態とは限りません。')
+    if any(not f.empty and f.index[-1]>prices.index[-1] for t,f in data.items() if t!='SPY'):
+        st.warning('一部ETFにSPYより新しい足があります。SPYの最終日までに限定して比較しています。')
+    ok=table['RS変化'].notna(); count=int(ok.sum())
+    if count<11: st.warning(f'比較可能 {count}/11業種。欠損があるため全11業種の順位は確定しません。以下は比較可能銘柄のみの暫定順です。')
+    if errors:
+        with st.expander('取得できなかった銘柄'): st.write(errors)
+    st.subheader('① 市場全体と強い・弱いセクター')
+    st.metric(f'SPYの{period}営業日騰落率',f'{market_return:+.2f}%' if np.isfinite(market_return) else '不足')
+    pos=table[ok & (table['株価変化']>0) & (table['RS変化']>0)]
+    defensive=table[ok & (table['株価変化']<=0) & (table['RS変化']>0)]
+    weak=table[ok & (table['RS変化']<0)]
+    st.write(f'比較可能 {count}/11 ／ 株価上昇かつ市場より強い {len(pos)} ／ 市場より強いが株価上昇なし {len(defensive)} ／ 市場より弱い {len(weak)}')
+    def names(f): return '、'.join(f'{t}（{r["業種"]}）' for t,r in f.iterrows()) or '該当なし'
+    st.success('株価も上昇し、市場より強い：'+names(pos))
+    st.info('市場より強いが株価は上昇していない：'+names(defensive))
+    st.warning('市場より弱い：'+names(weak))
+    pressure=pos[pos.CMF20>.05]; neutral=pos[pos.CMF20.isna() | (pos.CMF20<=.05)]
+    st.write('**上昇・相対強度・買い圧力が一致：** '+names(pressure))
+    if len(neutral): st.caption('強さはあるがCMFの買い圧力優勢は未確認：'+names(neutral))
+    st.caption('CMF20が+0.05超は買い圧力、−0.05未満は売り圧力、間は中立。独自の参考基準で、資金流入額や購入条件ではありません。')
+    st.subheader('② 強さのランキング｜棒グラフ')
+    sector_bars(table,market_return,period)
+    st.caption('灰色＝株価自体の騰落率、赤＝市場より強い、緑＝市場より弱い。RS変化率の大きい順。')
+    view=table.copy(); view.insert(0,'順位',ranks.iloc[-1].reindex(view.index).astype('Int64'))
+    for c in ['株価変化','RS変化','RS勢い変化','RS平均乖離','5日RS','20日RS','60日RS']:
+        view[c]=view[c].map(lambda x:f'{x:+.2f}%' if pd.notna(x) else '不足')
+    view['RS勢い変化']=table['RS勢い変化'].map(lambda x:f'{x:+.2f}pt' if pd.notna(x) else '不足')
+    view['CMF20']=view.CMF20.map(lambda x:f'{x:+.3f}' if pd.notna(x) else '不足')
+    st.dataframe(view[['順位','業種','状態','株価変化','RS変化','RS勢い変化','RS平均乖離','CMF20','5日RS','20日RS','60日RS','データ最終日']],use_container_width=True)
+    st.caption('RS勢い変化＝選択期間のRS変化率と5営業日前の同じRS変化率との差（ポイント）。プラスなら相対的な勢いが改善。')
+    st.subheader('③ セクターの順位の移り変わり｜色帯')
+    sector_heatmap(ranks,table)
+    st.markdown('🔴 上位に近い　／　灰色＝中位（6位）　／　🟢 下位に近い')
+    st.caption('左が過去、右が直近。直近30営業日について、選択期間のRS変化率を毎日順位付け。薄い空白色は全11業種の比較ができない日です。赤は資金流入そのものではありません。')
+    improving=table[ok & (table['RS勢い変化']>0)].sort_values('RS勢い変化',ascending=False)
+    worsening=table[ok & (table['RS勢い変化']<0)].sort_values('RS勢い変化')
+    st.write('**相対的な勢いが改善：** '+names(improving))
+    st.write('**相対的な勢いが悪化：** '+names(worsening))
+    st.subheader('④ 市場とセクターの値動きを比較')
+    defaults=list(table[ok].head(3).index)
+    selected=st.multiselect('表示するセクター',list(SECTORS),default=defaults,key='sector_graph_symbols')
+    window=st.slider('グラフの表示本数（営業日）',20,120,60,step=10,key='sector_graph_window')
+    plot=prices[['SPY',*selected]].tail(window)
+    good=[c for c in plot if plot[c].notna().all()]
+    omitted=[c for c in plot if c not in good]
+    if omitted: st.warning('表示期間中に欠損があるためグラフから除外：'+', '.join(omitted))
+    if good and len(plot)>1:
+        norm=plot[good].div(plot[good].iloc[0]).mul(100)
+        st.caption(f'{plot.index[0].date()}＝100。全線が同じ日から開始。')
+        st.line_chart(norm)
+        chosen=[c for c in good if c!='SPY']
+        if chosen:
+            ratios=rs[chosen]; base=ratios.loc[plot.index[0]]
+            scaled=ratios.div(base).mul(100)
+            ma=scaled.rolling(20,min_periods=20).mean()
+            focus=st.selectbox('RSラインと20日移動平均線を見るセクター',chosen,key='sector_focus')
+            st.line_chart(pd.DataFrame({'RS（対SPY）':scaled[focus],'RS20日平均':ma[focus],'基準100':100.0}).loc[plot.index])
+            st.caption('RSが上向き＝SPYより強くなる方向。100は表示開始時の相対強度であり、移動平均との比較は過去20営業日を使用。')
+    st.subheader('⑤ 初心者向けまとめ・相談')
+    if count<11 or not np.isfinite(market_return):
+        st.warning('一部データ不足。市場全体のセクター選好についての結論は保留してください。')
+    if np.isfinite(market_return) and market_return<0:
+        st.write('市場は選択期間で下落。市場より強くても値下がりしている業種と、実際に上昇している業種を区別してください。')
+    elif np.isfinite(market_return): st.write('市場は選択期間で横ばい以上。市場を上回っている業種を確認してください。')
+    st.write('購入前に詳しく調べる候補：'+names(pos)+'。既存の売買計画画面でステージ・押し目・反発・損失額を別途確認してください。')
+    st.caption('この比較はセリングクライマックスや底打ちを判定しません。個別株の売買条件・保有判定は変更しません。')
+    lines=[f'【米国11セクター比較・相談】 選択日 {anchor}／SPY最終日 {day}／{period}営業日／比較可能 {count}/11',f'SPY {market_return:+.2f}%' if np.isfinite(market_return) else 'SPY不足','株価上昇かつ市場より強い：'+names(pos),'市場より強いが株価上昇なし：'+names(defensive),'市場より弱い：'+names(weak),'買い圧力も一致：'+names(pressure), 'RS勢い改善：'+names(improving),'RS勢い悪化：'+names(worsening)]
+    for t,row in table.iterrows():
+        lines.append(f'{t} {row["業種"]}｜株価 {row["株価変化"]:+.2f}%｜RS {row["RS変化"]:+.2f}%｜5日前比 {row["RS勢い変化"]:+.2f}pt｜CMF {row.CMF20:+.3f}｜{row["状態"]}｜データ日 {row["データ最終日"]}'.replace('nan','不足'))
+    st.code('\n'.join(lines+['相談：市場の強弱とセクターの変化を解説してください。']),language=None)
+
+
+if page=="米国11セクター比較":
+    sector_dashboard(anchor,now)
+    st.stop()
 
 cutoff = confirmed_through(now, symbol)
 
