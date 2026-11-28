@@ -12,7 +12,7 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第9版：既存売買・保有管理・セクター改善シグナル事後検証")
+    st.caption("統合第10版：既存売買・保有管理・統合投資成績検証")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -1341,12 +1341,205 @@ def recovery_validation_display(data,prices,rs,ret,rel,day):
     with st.expander('改善シグナルの継続履歴'):
         st.dataframe(episodes.drop(columns='位置').sort_values(['発生日','ETF'],ascending=[False,True]),hide_index=True,use_container_width=True)
     st.warning('これは単発イベントの事後研究であり、資金配分を含むポートフォリオのバックテストではありません。税・為替・実際の約定・スリッページは未反映（想定コストのみ）。条件を後から選んだことによる偏り、同時発生・時系列相関があり、将来の成績を保証しません。')
-    return lines+['事後研究専用。資金配分なし・米ドル建て・税/為替/実約定未反映。データ欠損・相関・条件選定の偏りに注意。']
+    return lines+['事後研究専用。資金配分なし・米ドル建て・税/為替/実約定未反映。データ欠損・相関・条件選定の偏りに注意。']+combined_validation_display(data,prices,rs,ret,rel,episodes,start,fee)
+
+
+# ---------- 統合第10版：市場・ステージ・RS・CMF・損失管理の比較研究 ----------
+def combined_features(data, prices, rs, ret, rel):
+    """Signal-day features only. Completed Friday labels follow the existing conservative rule."""
+    idx=prices.index; p=prices.SPY
+    m50=p.rolling(50).mean(); m200=p.rolling(200).mean()
+    dd=(p/p.rolling(60).max()-1)*100
+    recent=dd.rolling(20,min_periods=20).min()
+    a=ret[5].SPY; b=ret[20].SPY
+    known=pd.concat([p,m50,m200,dd,recent,a,b],axis=1).apply(np.isfinite).all(axis=1)
+    market=pd.Series(np.select([(recent<=-8)&(dd<=-3)&(a>0),(p>=m50)&(p>=m200)&(b>0),(p<m50)&(b<0)],['急落後の反発','上昇環境','下落環境'],default='方向混在'),index=idx).where(known,'不足')
+    result={}
+    for t in SECTORS:
+        q=prices[t]; ratio=rs[t]
+        wp=q.resample('W-FRI').last().where(q.resample('W-FRI').count()==q.resample('W-FRI').size())
+        wr=ratio.resample('W-FRI').last().where(ratio.resample('W-FRI').count()==ratio.resample('W-FRI').size())
+        if idx[0].weekday()!=0: wp=wp.iloc[1:]; wr=wr.iloc[1:]
+        wm=wp.rolling(30).mean(); w1=(wm/wm.shift(1)-1)*100; w4=(wm/wm.shift(4)-1)*100
+        above=(wp>wm).astype(float).where(wp.notna()&wm.notna()).rolling(4).sum()
+        def daily(x): return x.reindex(idx,method='ffill')
+        stage_known=daily(above).notna()&daily(w1).notna()&daily(w4).notna()&q.rolling(50).mean().notna()&q.notna()
+        stage=(daily(above).eq(4)&daily(w4).gt(0)&daily(w1).ge(-.1)&q.ge(q.rolling(50).mean())).where(stage_known)
+        long=daily((wr/wr.rolling(52).mean()-1)*100)
+        r20=rel[20][t]; rs_ok=(long.gt(0)&r20.gt(0)).where(long.notna()&r20.notna())
+        f=data.get(t); cm=sector_cmf(f.reindex(idx)) if f is not None else pd.Series(np.nan,index=idx)
+        cm_ok=cm.ge(-.05).where(cm.notna())
+        result[t]=pd.DataFrame({'市場環境':market,'市場':market.isin(['急落後の反発','上昇環境']).where(known),'週足':stage,'RS':rs_ok,'CMF':cm_ok,'長期RS':long,'20日RS':r20,'CMF値':cm},index=idx)
+    return result
+
+COMBINED_RULES={'改善のみ':(), '市場のみ追加':('市場',), '週足のみ追加':('週足',), 'RSのみ追加':('RS',), 'CMFのみ追加':('CMF',), '市場＋週足＋RS＋CMF':('市場','週足','RS','CMF'), '全条件＋Stop':('市場','週足','RS','CMF')}
+COMBINED_AXES=['市場','週足','RS','CMF']
+
+def combined_stop_path(q, stop_pct, cost):
+    """Validated adjusted OHLC. Entry at first open, fixed stop; gap fills at open."""
+    entry=float(q.Open.iloc[0]); stop=entry*(1-stop_pct/100); low=entry; exit_price=float(q.Close.iloc[-1]); exit_i=len(q)-1; reason='期間満了'
+    for j,r in enumerate(q.itertuples()):
+        if j>0 and r.Open<=stop:
+            exit_price=float(r.Open); exit_i=j; low=min(low,exit_price); reason='窓開けStop'; break
+        if r.Low<=stop:
+            exit_price=stop; exit_i=j; low=min(low,stop); reason='日中Stop'; break
+        low=min(low,float(r.Low))
+    return (100*(exit_price/entry*(1-cost)/(1+cost)-1), min(0.,100*(low/entry-1)), q.index[exit_i],reason)
+
+
+def combined_event_study(data,idx,features,episodes,h,fee,stop):
+    # Fixed baseline selection, shared by every filter. No earlier reuse after a Stop.
+    records=[]; last={}; excluded={'条件データ不足':0,'評価期間不足':0,'保有期間重複':0,'価格欠損':0}; cost=fee/10000
+    for t,day,i,run,endkind in episodes.itertuples(index=False,name=None):
+        v=features[t].iloc[i]
+        if v[COMBINED_AXES].isna().any(): excluded['条件データ不足']+=1; continue
+        if i+h>=len(idx): excluded['評価期間不足']+=1; continue
+        if i<last.get(t,-1): excluded['保有期間重複']+=1; continue
+        # reserve baseline window before looking at outcomes
+        last[t]=i+h
+        base=validation_outcome(data.get(t),idx,i,h,cost); spy=validation_outcome(data.get('SPY'),idx,i,h,cost)
+        if base is None or spy is None: excluded['価格欠損']+=1; continue
+        path=data[t].reindex(idx[i+1:i+h+1]); so=combined_stop_path(path,stop,cost)
+        records.append(dict(ETF=t,検出日=day,買付日=idx[i+1],評価日=idx[i+h],市場環境=v['市場環境'],市場=bool(v['市場']),週足=bool(v['週足']),RS=bool(v['RS']),CMF=bool(v['CMF']),損益率=base[0],最大逆行=base[1],SPY損益=spy[0],Stop損益=so[0],Stop逆行=so[1],Stop決済日=so[2],Stop理由=so[3]))
+    cols=['ETF','検出日','買付日','評価日','市場環境',*COMBINED_AXES,'損益率','最大逆行','SPY損益','Stop損益','Stop逆行','Stop決済日','Stop理由']
+    return pd.DataFrame(records,columns=cols),excluded
+
+
+def combined_filter(df, axes):
+    return df.loc[df[list(axes)].all(axis=1)] if axes else df
+
+
+def combined_stats(df, stopped=False):
+    k='Stop損益' if stopped else '損益率'; a='Stop逆行' if stopped else '最大逆行'
+    if df.empty: return dict(件数=0,検出日数=0,平均損益=np.nan,SPY差=np.nan,中央値=np.nan,利益割合=np.nan,平均逆行=np.nan,最悪逆行=np.nan,同一件Stop差=np.nan)
+    daily=df.groupby('検出日')[[k,'SPY損益']].mean()
+    paired=(df.Stop損益-df.損益率).groupby(df.検出日).mean().mean()
+    return dict(件数=len(df),検出日数=len(daily),平均損益=daily[k].mean(),SPY差=(daily[k]-daily.SPY損益).mean(),中央値=df[k].median(),利益割合=100*(df[k]>0).mean(),平均逆行=df[a].mean(),最悪逆行=df[a].min(),同一件Stop差=paired if stopped else np.nan)
+
+
+def combined_portfolio(data,idx,features,episodes,start,h,fee,stop_pct,slots,axes,stopped):
+    """Cash-constrained simulation, no future-conditioned trades. End-of-study liquidation."""
+    cost=fee/10000; cash=10000.; held={}; trades=[]; equity=[]; rejected=0; missing=0; unknown=0
+    start_i=int(idx.searchsorted(start)); by={}
+    for t,day,i,run,endkind in episodes.itertuples(index=False,name=None):
+        v=features[t].iloc[i]
+        if v[COMBINED_AXES].isna().any(): unknown+=1; continue
+        if all(bool(v[k]) for k in axes): by.setdefault(i+1,[]).append(t)
+    frames={t:data[t].reindex(idx) for t in SECTORS if t in data}
+    def close_trade(t,price,i,why):
+        nonlocal cash
+        z=held.pop(t); amount=z['qty']*price*(1-cost); cash+=amount
+        trades.append({'ETF':t,'買付日':idx[z['i']],'決済日':idx[i],'損益率':100*(amount/z['paid']-1),'理由':why})
+    def valid(x): return np.isfinite(x) and x>0
+    for i in range(start_i,len(idx)):
+        # Existing positions: overnight gap exits known at the open.
+        for t in list(held):
+            r=frames[t].iloc[i]; z=held[t]
+            if not valid(r.Open): return None,trades,dict(理由=f'{idx[i].date()} {t} 保有中の始値欠損',枠不足等=rejected,買付不能=missing,条件不明=unknown)
+            if stopped and r.Open<=z['stop']: close_trade(t,float(r.Open),i,'窓開けStop')
+        # Opening equity: proceeds from intraday exits are NOT available at this open.
+        opening=cash+sum(z['qty']*float(frames[t].Open.iloc[i]) for t,z in held.items())
+        for t in sorted(by.get(i,[])):
+            if t in held or len(held)>=slots or cash<=1e-8: rejected+=1; continue
+            r=frames[t].iloc[i] if t in frames else None
+            if r is None or not valid(r.Open): missing+=1; continue
+            paid=min(cash,opening/slots); entry=float(r.Open); qty=paid/(entry*(1+cost)); cash-=paid
+            held[t]=dict(qty=qty,paid=paid,i=i,stop=entry*(1-stop_pct/100),end=i+h-1)
+        for t in list(held):
+            r=frames[t].iloc[i]; z=held[t]
+            if not all(valid(r[k]) for k in ['Open','High','Low','Close']) or r.High<max(r.Open,r.Low,r.Close) or r.Low>min(r.Open,r.High,r.Close):
+                return None,trades,dict(理由=f'{idx[i].date()} {t} 保有中のOHLC欠損・異常',枠不足等=rejected,買付不能=missing,条件不明=unknown)
+            if stopped and r.Low<=z['stop']: close_trade(t,z['stop'],i,'日中Stop')
+            elif i>=z['end'] or i==len(idx)-1: close_trade(t,float(r.Close),i,'期間満了' if i>=z['end'] else '検証末強制決済')
+        equity.append((idx[i],cash+sum(z['qty']*float(frames[t].Close.iloc[i]) for t,z in held.items())))
+    return pd.Series(dict(equity),name='資産'),trades,dict(理由='完了',枠不足等=rejected,買付不能=missing,条件不明=unknown)
+
+
+def combined_portfolio_stats(eq,trades):
+    if eq is None or eq.empty: return dict(資産損益=np.nan,最大DD=np.nan,取引数=len(trades),利益割合=np.nan)
+    peak=eq.cummax().clip(lower=10000.)
+    return dict(資産損益=100*(eq.iloc[-1]/10000-1),最大DD=100*(eq/peak-1).min(),取引数=len(trades),利益割合=100*np.mean([r['損益率']>0 for r in trades]) if trades else np.nan)
+
+
+def combined_validation_display(data,prices,rs,ret,rel,episodes,start,fee):
+    st.subheader('⑨ 市場・週足ステージ・RS・CMF・損失管理の統合検証（第10版）')
+    if not st.checkbox('統合比較を実行する',value=True,key='combined_enable'): return ['【統合検証】表示オフ']
+    st.caption('⑧と同じ期間・片道コスト。既存の改善候補を入口として、条件を加える効果を調べる研究専用機能です。')
+    h=st.selectbox('保有期間（買付日を1日目）',[5,10,20],index=2,key='combined_h')
+    stop=st.number_input('固定Stop幅（買値からの下落％）',min_value=1.,max_value=20.,value=5.,step=1.,key='combined_stop')
+    slots=st.selectbox('同時保有の上限（均等枠）',[1,3,5,11],index=2,key='combined_slots')
+    st.caption('市場：急落後の反発＝直近20本に60日高値比−8%以下、現在−3%以下かつ5日上昇。上昇＝50/200日線以上・20日上昇。下落＝50日線未満・20日下落。その他は方向混在。反発→上昇→下落の順で分類。市場フィルターは反発・上昇を許可。')
+    st.caption('週足ステージ判定（既存の上昇条件の代理）：直近4確定週が各30週線超・30週線4週前比プラス・前週比−0.1%以上・日足50日線以上。正式な第2ステージのブレイクアウト判定とは異なります。RS＝20日RSと長期RSがともにプラス。CMF＝−0.05以上（中立を含む）。')
+    st.caption('Stopは固定幅。翌日始値がStop以下ならその始値、日中安値がStop以下ならStop価格で約定と仮定。買付当日も判定。ギャップで設定幅を超える損失があります。')
+    idx=prices.index; features=combined_features(data,prices,rs,ret,rel)
+    ev,exc=combined_event_study(data,idx,features,episodes,h,float(fee),float(stop))
+    rows=[]
+    for name,axes in COMBINED_RULES.items():
+        sub=combined_filter(ev,axes); rows.append(dict(方式=name,**combined_stats(sub,name=='全条件＋Stop')))
+    tbl=pd.DataFrame(rows); st.markdown('**① 条件別の取引成績（同じ基礎イベント集合）**'); st.dataframe(tbl.round(3),hide_index=True,use_container_width=True)
+    st.caption(f'基礎イベント {len(ev)}件／除外 {exc}。平均とSPY差は検出日均等、中央値・利益割合・逆行は取引単位。Stopの効果は同じ全条件通過イベントの損益差。Stop後の現金は評価期限まで利息ゼロ、SPYは期限まで保有。フィルターの平均は異なる部分集合であり因果を示しません。')
+    if tbl.平均損益.notna().any(): st.bar_chart(tbl.set_index('方式')[['平均損益','SPY差']])
+    st.markdown('**② 市場環境ごとの成績（改善のみ／全条件＋Stop）**')
+    regime=[]
+    for m in ['上昇環境','下落環境','急落後の反発','方向混在']:
+        sub=ev[ev.市場環境==m]
+        for label,axes,stopped in [('改善のみ',(),False),('全条件＋Stop',COMBINED_AXES,True)]: regime.append(dict(市場環境=m,方式=label,**combined_stats(combined_filter(sub,axes),stopped)))
+    rg=pd.DataFrame(regime); st.dataframe(rg.round(3),hide_index=True,use_container_width=True)
+    st.markdown('**③ 前半・後半で再現性を確認**')
+    cut=pd.Timestamp(start)+(idx[-1]-pd.Timestamp(start))/2; cut=cut.normalize(); periods=[]
+    for label,sub in [('前半',ev[ev.評価日<cut]),('後半',ev[ev.検出日>=cut])]:
+        for name in ['改善のみ','市場＋週足＋RS＋CMF','全条件＋Stop']:
+            periods.append(dict(期間=label,方式=name,**combined_stats(combined_filter(sub,COMBINED_RULES[name]),name=='全条件＋Stop')))
+    pt=pd.DataFrame(periods); st.dataframe(pt.round(3),hide_index=True,use_container_width=True)
+    st.caption(f'分割日 {cut.date()}。境界をまたぐ評価を除外。条件を固定した期間別の参考比較で、真の未使用期間・統計的有意性の検証ではありません。')
+    st.markdown('**④ 資金配分とStopを含む資産推移**')
+    st.caption('初期資金10,000米ドル、信用なし、端株可、最大保有枠で始値時点の資産を均等割り。現金不足なら縮小、同時候補はETFコード順（優劣の順位ではない）。保有中の同銘柄は見送り。終値で時価評価し、最終日は強制決済。')
+    portfolio=[]; curves={}; alltrades=[]
+    for name in ['改善のみ','市場＋週足＋RS＋CMF','全条件＋Stop']:
+        eq,tr,info=combined_portfolio(data,idx,features,episodes,start,h,float(fee),float(stop),slots,COMBINED_RULES[name],name=='全条件＋Stop')
+        portfolio.append(dict(方式=name,**combined_portfolio_stats(eq,tr),**info))
+        if eq is not None and not eq.empty: curves[name]=eq
+        for r in tr: alltrades.append(dict(方式=name,**r))
+    # Buy-and-hold benchmark, same date range, fees at entry and exit.
+    q=data['SPY'].reindex(idx[idx>=start]); cost=float(fee)/10000
+    if len(q) and np.isfinite(q[['Open','Close']]).all().all() and (q[['Open','Close']]>0).all().all():
+        spy=10000*q.Close/(q.Open.iloc[0]*(1+cost)); spy.iloc[-1]*=1-cost; curves['SPY保有']=spy
+        ps=combined_portfolio_stats(spy,[{'損益率':100*(spy.iloc[-1]/10000-1)}]); portfolio.append(dict(方式='SPY保有',**ps,理由='完了'))
+    pf=pd.DataFrame(portfolio); st.dataframe(pf.round(3),hide_index=True,use_container_width=True)
+    if curves: st.line_chart(pd.DataFrame(curves))
+    st.caption('最大DD＝資産の過去最高値からの最大下落率（終値ベース、日中DDではない）。保有中に価格欠損・異常がある方式は資産成績を保留し、都合の良い補完をしません。未約定や税、為替、追加スリッページ、現金金利は未反映。')
+    st.markdown('**⑤ 現在の市場と各セクターの追加条件**')
+    cur=[]
+    for t,f in features.items():
+        v=f.iloc[-1]; row={'ETF':t,'業種':SECTORS[t],'市場環境':v['市場環境']}
+        for k in COMBINED_AXES: row[k]='不足' if pd.isna(v[k]) else '成立' if v[k] else '未成立'
+        row['追加条件成立数']=int(sum(bool(v[k]) for k in COMBINED_AXES)) if v[COMBINED_AXES].notna().all() else np.nan
+        cur.append(row)
+    ct=pd.DataFrame(cur); st.dataframe(ct,hide_index=True,use_container_width=True)
+    st.caption('追加条件のみの現在値。改善候補の新規発生や購入条件の成立を意味しません。')
+    def fmt(x): return f'{x:+.3f}' if pd.notna(x) else '不足'
+    base=tbl.iloc[0]; comb=tbl.iloc[-2]; stopped=tbl.iloc[-1]
+    if comb.件数<30 or comb.検出日数<30: msg='全条件の比較件数・日数が少なく、優劣の判断は保留。'
+    elif comb.SPY差<=0 or stopped.SPY差<=0: msg='全条件またはStop付きでSPY超過が確認できず、優位性は未確認。'
+    else: msg='全条件・Stop付きの平均SPY差はプラス。ただし別期間での確認が必要。'
+    st.write('**初心者向けコメント：** '+msg)
+    st.caption('30件・30日は参考の最低件数であり有意性の保証ではありません。条件を変えて良い結果だけを選ばないでください。')
+    with st.expander('統合検証の取引明細・CSV'):
+        st.dataframe(ev.round(3),hide_index=True,use_container_width=True)
+        st.download_button('統合イベント明細CSV',ev.to_csv(index=False).encode('utf-8-sig'),file_name='combined_events.csv',mime='text/csv',key='combined_event_csv')
+        tr=pd.DataFrame(alltrades); st.download_button('資産検証取引明細CSV',tr.to_csv(index=False).encode('utf-8-sig'),file_name='combined_portfolio.csv',mime='text/csv',key='combined_port_csv')
+    lines=[f'【統合検証・第10版】{pd.Timestamp(start).date()}〜{idx[-1].date()}／{h}営業日保有／Stop {stop:.1f}%／片道 {fee:.1f}bp／最大{slots}枠／基礎{len(ev)}件／除外{exc}', '平均・SPY差は検出日均等。週足は既存の上昇条件代理。市場はSPYのみ。']
+    for r in rows: lines.append(f'{r["方式"]}：{r["件数"]}件/{r["検出日数"]}日／平均 {fmt(r["平均損益"])}%／SPY差 {fmt(r["SPY差"])}pt／中央値 {fmt(r["中央値"])}%／利益割合 {fmt(r["利益割合"])}%／平均逆行 {fmt(r["平均逆行"])}%／最悪逆行 {fmt(r["最悪逆行"])}%／同一件Stop差 {fmt(r["同一件Stop差"])}pt')
+    for r in regime: lines.append(f'市場別 {r["市場環境"]}・{r["方式"]}：{r["件数"]}件/{r["検出日数"]}日／平均 {fmt(r["平均損益"])}%／SPY差 {fmt(r["SPY差"])}pt')
+    for r in periods: lines.append(f'期間別 {r["期間"]}・{r["方式"]}：{r["件数"]}件/{r["検出日数"]}日／平均 {fmt(r["平均損益"])}%／SPY差 {fmt(r["SPY差"])}pt')
+    for r in portfolio: lines.append(f'資産 {r["方式"]}：損益 {fmt(r["資産損益"])}%／最大DD {fmt(r["最大DD"])}%／{r["取引数"]}件／{r["理由"]}／枠不足等 {r.get("枠不足等","—")}／買付不能 {r.get("買付不能","—")}／条件不明 {r.get("条件不明","—")}')
+    for r in cur: lines.append(f'現在 {r["ETF"]}：'+ '／'.join(f'{k} {r[k]}' for k in ['市場環境',*COMBINED_AXES]))
+    return lines+[f'分割日 {cut.date()}。'+msg,'研究専用。将来の優位性・売買条件ではない。資産検証は終値DD、税・為替・実約定未反映。']
 
 
 def sector_dashboard(anchor, now):
     st.title('米国11セクター｜強弱・資金の動き')
-    st.caption('統合第9版｜複数指標の同時改善と事後検証')
+    st.caption('統合第10版｜市場・週足・RS・CMF・損失管理の統合検証')
     st.caption('SPYを米国大型株市場の基準として、配当調整済み日足を比較します。実際のETF資金流入額ではありません。')
     through=min(anchor,confirmed_through(now,'SPY'))
     period=st.radio('比較期間（営業日）',[5,20,60],index=1,horizontal=True,key='sector_period')
@@ -1452,7 +1645,7 @@ def sector_dashboard(anchor, now):
         lines.append(f'{t} {row["業種"]}｜株価 {row["株価変化"]:+.2f}%｜RS {row["RS変化"]:+.2f}%｜5日前比 {row["RS勢い変化"]:+.2f}pt（{row["RS勢い判定"]}）｜CMF {row.CMF20:+.3f}（{row["CMF判定"]}）｜{row["状態"]}｜データ日 {row["データ最終日"]}'.replace('nan','不足'))
         v=metrics[t]
         lines.append(f'  局面：{row["局面"]}｜理由：{row["局面理由"]}｜次：{row["次の条件"]}｜確定週 {v["week"]}｜終値 {v["close"]:.2f}｜20/50/200日線 {v["ma20"]:.2f}/{v["ma50"]:.2f}/{v["ma200"]:.2f}｜30週線 {v["wma"]:.2f}｜直近4確定週が30週線超 {"成立" if v["above4"]==1 else "未成立" if v["above4"]==0 else "不足"}｜前週比 {v["w1"]:+.2f}%｜4週前比 {v["w4"]:+.2f}%｜5日株価 {v["ret5"]:+.2f}%｜20日株価 {v["ret20"]:+.2f}%｜20日RS {v["rs20"]:+.2f}%｜RS平均乖離 {v["gap"]:+.2f}%｜RS勢い {v["delta"]:+.2f}pt｜長期RS {v["longrs"]:+.2f}%｜CMF5日前差 {v["cmf_delta"]:+.3f}'.replace('nan','不足'))
-    st.code('\n'.join(lines+summary_lines+recovery_lines+validation_lines+['相談：市場の強弱とセクターの変化、改善シグナルの検証成績を解説してください。']),language=None)
+    st.code('\n'.join(lines+summary_lines+recovery_lines+validation_lines+['相談：市場の強弱とセクターの変化、改善シグナルと統合検証の成績を解説してください。']),language=None)
 
 
 if page=="米国11セクター比較":
