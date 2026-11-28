@@ -902,3 +902,120 @@ with st.expander("判定ルールと過去日の見方"):
 カップ候補は過去の高値から8〜45％下げ、右側高値が左側の±6％に戻り、上半分に5〜15日の取っ手がある形状の近似です。圧縮は前日のボリンジャーバンド幅がその前の最大120日で下位20％。上抜けは取っ手上限と左側高値を終値で超える判定です。
 RSは市場ETFとの価格比、CMF20は終値位置と出来高の補助指標。大口の身元は分かりません。
 過去を振り返るには分析日を選び、必要に応じて自動判定と理由を保存してから翌日を表示します。判定には表示日までの足を使用。日付や銘柄を変えると選んだ分析日に戻ります。記録はアプリと同じフォルダに保存します。""")
+
+# Beginner-facing summary: reuse the actual decision and its inputs, without
+# changing the trading rules or making a second, competing recommendation.
+def beginner_summary():
+    st.divider()
+    st.header('初心者向け総合診断')
+    st.caption(f'{symbol} ｜ {day} の確定日足までの分析（取得データに基づく内部確認）')
+    if day < anchor:
+        st.warning(f'選択日 {anchor} の株価は未取得です。以下は {day} 時点の結果です。')
+    message = f'総合判定：{choice} ／ 手法：{method}'
+    if choice == '購入条件成立':
+        st.success(message)
+    elif choice in ('監視', '待ち', '判定保留'):
+        st.warning(message)
+    else:
+        st.info(message)
+    st.write(reason)
+    st.subheader('① ステージ判定：上昇期の条件を満たしているか')
+    st.write({'監視対象':'第2ステージの監視条件を満たしています。', '監視対象外':'第2ステージの監視条件がそろっていません。', '判定保留':'必要な週足データを確認できません。'}.get(watch, watch))
+    st.write(weekly_reason)
+    st.caption(f'使用した確定週：{week_end}')
+    for item in weekly_details:
+        st.caption(item)
+    st.subheader('② 市場より強いか・買い圧力はあるか')
+    if len(pairs) >= 2:
+        last = pairs.iloc[-1]
+        if pairs.index[-1] != d.index[-1]:
+            st.warning('市場比較の日付が分析日と一致しません。最新の比較は保留です。')
+        st.caption(f'比較対象：{benchmark} ｜ 比較最終日：{pairs.index[-1].date()}')
+        if pd.notna(last.stock_change20) and pd.notna(last.market_change20):
+            returns = pd.DataFrame({'20営業日騰落率（％）':[last.stock_change20,last.market_change20]},index=[symbol,benchmark])
+            st.bar_chart(returns)
+            st.write(f'銘柄 {last.stock_change20:+.2f}％ ／ 市場 {last.market_change20:+.2f}％ ／ RS変化 {last.rs_change20:+.2f}％')
+            check = (1+last.stock_change20/100)/(1+last.market_change20/100)*100-100 if last.market_change20 > -100 else np.nan
+            if np.isfinite(check):
+                st.caption('RS変化率の計算照合：'+('一致' if np.isclose(check,last.rs_change20) else '不一致・要確認'))
+        for sentence in relative_lines:
+            st.write(sentence)
+    else:
+        st.info('市場との比較データが不足しています。')
+    v = r['出来高比']
+    if pd.notna(v):
+        st.write(f'当日の出来高：{v:.2f}倍（'+('平均より少ない' if v<1 else '平均より多い' if v>1 else '平均と同じ')+'）')
+        if v<1:
+            st.caption('過去の買い圧力が強くても、当日に大きな資金が流入したとは断定できません。')
+    else:
+        st.caption('当日の出来高倍率は未取得です。')
+    st.subheader('③ 押し目：あと何円・何ドル動けばよいか')
+    st.write(f'終値：{r.Close:,.2f}{currency} ／ 安値：{r.Low:,.2f}{currency}')
+    for z in zones:
+        st.markdown(f"**{z['name']}：{z['level']:,.2f}{currency}**")
+        st.write(f"接近帯：{z['lower']:,.2f}〜{z['upper']:,.2f}{currency} ／ {z['position']}")
+        st.caption(z['status'])
+    if not zones:
+        st.info(no_zone)
+    prev = float(d.High.iloc[-2])
+    if pull == '接近・反発待ち':
+        st.warning(f'価格帯には接近済み。次は反発待ちです。分析日の基準は終値で {prev:,.2f}{currency} を超えること。基準まであと {price_gap(max(0,prev-r.Close),r.Close,currency)}。')
+    elif pull == '接近待ち':
+        st.info('接近条件がまだ成立していません。価格帯と安値・終値の条件を確認します。')
+    elif pull == '反発確認':
+        st.success('日足の反発条件は成立しています。週足と資金条件は別に確認します。')
+    else:
+        st.write(pull)
+    # Price ladder uses a separate horizontal range for the nearest support.
+    if zones:
+        z=zones[0]
+        lo=min(z['lower'],r.Close,prev); hi=max(z['upper'],r.Close,prev)
+        span=max(hi-lo,abs(r.Close)*.005, .0001)
+        def x(price): return 18+284*(price-lo)/span
+        from html import escape
+        svg=f'''<svg viewBox="0 0 320 150" style="width:100%;max-width:640px" role="img" aria-label="押し目価格帯と終値の位置">
+        <rect x="{x(z['lower']):.2f}" y="43" width="{max(1,x(z['upper'])-x(z['lower'])):.2f}" height="30" fill="#fde68a" stroke="#ca8a04"/>
+        <line x1="{x(z['level']):.2f}" x2="{x(z['level']):.2f}" y1="43" y2="73" stroke="#a16207" stroke-width="2"/>
+        <line x1="{x(r.Close):.2f}" x2="{x(r.Close):.2f}" y1="20" y2="86" stroke="#111827" stroke-width="2"/>
+        <circle cx="{x(r.Close):.2f}" cy="58" r="4" fill="#111827"/>
+        <line x1="{x(prev):.2f}" x2="{x(prev):.2f}" y1="43" y2="98" stroke="#dc2626" stroke-width="2" stroke-dasharray="4 3"/>
+        <text x="12" y="14" font-size="11" fill="#111827">黒：終値 {r.Close:,.2f}</text>
+        <text x="12" y="111" font-size="11" fill="#a16207">黄色：{escape(z['name'])}の接近帯 {z['lower']:,.2f}〜{z['upper']:,.2f}</text>
+        <text x="12" y="130" font-size="11" fill="#dc2626">赤破線：前日高値 {prev:,.2f}（反発基準）</text>
+        </svg>'''
+        embed_html('<body style="margin:0;background:white;font-family:system-ui">'+svg+'</body>',height=155)
+    st.caption('前日高値と接近帯は翌営業日に更新されます。上の価格は固定の買い注文価格ではありません。')
+    st.write(f'別手法（カップ上抜け）：{handle}。{plans["カップ上抜け"][1]}')
+    st.subheader('④ 資金計画：実際に何株買える設定か')
+    st.write(f'想定買値 {entry:,.2f}{currency} ／ 撤退候補 {stop:,.2f}{currency}')
+    st.write(f'設定現金 {budget:,.0f}円 ／ 許容損失 {budget*risk/100:,.0f}円（{risk:g}％） ／ 売買単位 {unit}株')
+    if entry>stop:
+        per=entry-stop
+        st.write(f'1株の想定損失：{per:,.2f}{currency}（{per/entry*100:.2f}％）')
+        st.write(f'利益目標：{target:,.2f}{currency}（{(target/entry-1)*100:.2f}％） ／ 利益と損失の比率 {mult:g}：1')
+        if fx and np.isfinite(fx) and fx>0:
+            min_cash=entry*unit*fx; min_risk=per*unit*fx
+            st.write(f'最低{unit}株に必要な購入資金：{min_cash:,.0f}円 ／ 許容損失：{min_risk:,.0f}円')
+            st.write(f'購入可能株数（設定上）：{qty:,}株 ／ 予定損失：{qty*per*fx:,.0f}円')
+            if qty<unit:
+                reasons=[]
+                if budget<min_cash: reasons.append('購入資金が不足')
+                if budget*risk/100<min_risk: reasons.append('許容損失の上限を超過')
+                st.warning('最低売買単位に届きません。'+('・'.join(reasons) if reasons else '株数計算の設定を確認してください。')+'。0株の予定損失0円は、安全という意味ではありません。')
+        else:
+            st.warning('為替未取得のため円換算・株数の確認は保留です。')
+    else:
+        st.warning('想定買値が撤退価格以下です。損失幅を計算できません。')
+    if cap and entry>cap:
+        st.warning('想定買値が設定した買値上限を超えています。')
+    st.caption('手数料・税金・実際の約定価格・窓開けによる損失は含まれていません。')
+    st.subheader('⑤ 結局、次に何を確認すればよいか')
+    if watch!='監視対象':
+        st.write('まず週足のステージ判定を確認します。'+weekly_reason)
+    else:
+        st.write(f'{method}：{daily_reason}')
+        if qty<unit:
+            st.write('さらに、最低売買単位を確保できる資金設定か確認してください。')
+    st.caption('この診断は既存のルールと取得済みデータを整理したものです。外部サイトとの独立照合、将来の株価予測、実際の資金流入額の確認は行っていません。購入条件成立は利益を保証しません。')
+
+beginner_summary()
