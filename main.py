@@ -12,7 +12,7 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第8版：既存売買・保有管理と米国11セクター同時改善ウォッチ")
+    st.caption("統合第9版：既存売買・保有管理・セクター改善シグナル事後検証")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -103,10 +103,10 @@ SECTORS = {
 }
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def sector_download(as_of):
+def sector_download(as_of, history_days=820):
     import yfinance as yf
     tickers = ['SPY', *SECTORS]
-    args = dict(start=as_of-timedelta(days=820), end=as_of+timedelta(days=1),
+    args = dict(start=as_of-timedelta(days=history_days), end=as_of+timedelta(days=1),
                 interval='1d', auto_adjust=True, progress=False, timeout=15)
     data, errors = {}, {}
     try:
@@ -1134,9 +1134,219 @@ def market_recovery_display(data,prices,ret,rel,rows,metrics):
     return lines+['市場の底打ち確定は行わない。売買条件には反映しない。']
 
 
+# ---------- 統合第9版：改善シグナルの継続性・過去成績の事後検証 ----------
+# 検出時点の条件は第8版と同一。将来足は成績の測定だけに使用。
+def validation_history(data, prices, rs, ret, rel):
+    idx=prices.index; result={}
+    for t in SECTORS:
+        v=recovery_condition_series(prices,ret,rel,t)
+        count=v['count']; ratio=rs[t]
+        f=data.get(t)
+        cm=sector_cmf(f.reindex(idx)) if f is not None else pd.Series(np.nan,index=idx)
+        # 金曜ラベルが到来するまでは当週の値を利用しない（既存の確定週規則）。
+        wr=ratio.resample('W-FRI').last().where(ratio.resample('W-FRI').count()==ratio.resample('W-FRI').size())
+        if idx[0].weekday()!=0: wr=wr.iloc[1:]
+        long=(wr/wr.rolling(52,min_periods=52).mean()-1)*100
+        ld=(long-long.shift(4)).where(long.rolling(5,min_periods=5).count()==5)
+        # method=ffill は日付ラベルだけを対応付ける。欠損した週の値は補完しない。
+        long=long.reindex(idx,method='ffill'); ld=ld.reindex(idx,method='ffill')
+        changes=pd.DataFrame({'count':count.diff(),'rs':v['delta'],'long':ld,'cmf':cm.diff(5)},index=idx)
+        levels=pd.DataFrame({'count':count,'ret20':ret[20][t],'long':long,'cmf':cm},index=idx)
+        known=np.isfinite(changes).all(axis=1)&np.isfinite(levels).all(axis=1)
+        thresholds=pd.Series({'count':1.,'rs':1.,'long':1.,'cmf':.02})
+        good=changes.ge(thresholds).sum(axis=1).where(known)
+        bad=changes.le(-thresholds).sum(axis=1).where(known)
+        weak=((count<4)|(ret[20][t]<=0)|(long<=0)|(cm<-.05)).where(known)
+        candidate=(good.ge(3)&bad.eq(0)&weak.eq(True)).where(known)
+        # 強さを維持している別グループも比較用に保持する。
+        strong=(good.ge(3)&bad.eq(0)&weak.eq(False)).where(known)
+        result[t]=pd.DataFrame({'known':known,'weak':weak,'candidate':candidate,'strong':strong,'good':good,'bad':bad,'count':count},index=idx)
+    return result
+
+
+def validation_episodes(history,start):
+    records=[]
+    for t,h in history.items():
+        a=h.candidate; idx=a.index
+        # 新規発生＝前日が明示的に非候補、当日候補。欠損直後の候補は新規とはしない。
+        begins=a.eq(True)&a.shift(1).eq(False)
+        for i in np.flatnonzero(begins.to_numpy()):
+            if idx[i]<start: continue
+            j=i+1
+            while j<len(a) and pd.notna(a.iloc[j]) and bool(a.iloc[j]): j+=1
+            end_kind='期間末・継続観察中' if j==len(a) else 'データ不足・継続不明' if pd.isna(a.iloc[j]) else '弱さの条件解消' if h.weak.iloc[j]==False else '候補条件終了'
+            records.append({'ETF':t,'発生日':idx[i],'位置':int(i),'継続日数':j-i,'終了区分':end_kind})
+    return pd.DataFrame(records,columns=['ETF','発生日','位置','継続日数','終了区分']).sort_values(['発生日','ETF']).reset_index(drop=True)
+
+
+def validation_persistence(episodes):
+    out=[]
+    for n in (2,5,10):
+        success=int((episodes.継続日数>=n).sum())
+        failed=int(((episodes.継続日数<n)&episodes.終了区分.isin(['候補条件終了','弱さの条件解消'])).sum())
+        out.append({'確認日数':n,'継続確認':success,'途中終了':failed,'未確定・欠損':len(episodes)-success-failed,'判定可能':success+failed,'継続割合':100*success/(success+failed) if success+failed else np.nan})
+    return pd.DataFrame(out)
+
+
+def validation_outcome(frame,idx,i,h,cost):
+    # signal close i -> next observed session open i+1 -> close i+h.
+    if frame is None or i+h>=len(idx): return None
+    q=frame.reindex(idx[i+1:i+h+1])
+    if not {'Open','High','Low','Close'}.issubset(q.columns): return None
+    vals=q[['Open','High','Low','Close']].to_numpy(float)
+    if not np.isfinite(vals).all() or (vals<=0).any(): return None
+    if (q.High<q[['Open','Close','Low']].max(axis=1)).any() or (q.Low>q[['Open','Close','High']].min(axis=1)).any(): return None
+    entry=float(q.Open.iloc[0]); end=float(q.Close.iloc[-1]); factor=(1-cost)/(1+cost)
+    gross=end/entry
+    net=gross*factor
+    # 日中安値による買値からの最大逆行（0以下）。ピークからの最大DDではない。
+    mae=min(0.,(float(q.Low.min())/entry-1)*100)
+    return (100*(net-1),mae)
+
+
+def validation_evaluate(data,idx,history,episodes,h,cost_bps):
+    records=[]; skipped={'評価期間不足':0,'保有期間重複':0,'価格欠損':0}; last_exit={}; cost=cost_bps/10000
+    # 同一ETFの保有期間が重なる新規イベントは除外。シグナルの出現順に処理。
+    for row in episodes.itertuples(index=False,name=None):
+        t,day,i,run,endkind=row
+        if i+h>=len(idx): skipped['評価期間不足']+=1; continue
+        if i<last_exit.get(t,-1): skipped['保有期間重複']+=1; continue
+        stock=validation_outcome(data.get(t),idx,i,h,cost)
+        spy=validation_outcome(data.get('SPY'),idx,i,h,cost)
+        if stock is None or spy is None: skipped['価格欠損']+=1; continue
+        last_exit[t]=i+h
+        # 同日の弱い・非候補ETFを全て対照候補とする。同一の入口・出口・コスト。
+        # 価格欠損の対照を都合よく除かない：該当対照が欠損なら対照比較を保留。
+        controls=[k for k,v in history.items() if k!=t and bool(v.known.iloc[i]) and v.weak.iloc[i]==True and v.candidate.iloc[i]==False]
+        ctrl=[validation_outcome(data.get(k),idx,i,h,cost) for k in controls]
+        baseline=float(np.mean([x[0] for x in ctrl])) if ctrl and all(x is not None for x in ctrl) else np.nan
+        records.append({'ETF':t,'検出日':day,'買付日':idx[i+1],'評価日':idx[i+h],'継続日数':run,'継続状態':endkind,'損益率':stock[0],'SPY損益率':spy[0],'対SPY差':stock[0]-spy[0],'対照損益率':baseline,'対照差':stock[0]-baseline,'対照数':len(controls),'最大逆行率':stock[1]})
+    columns=['ETF','検出日','買付日','評価日','継続日数','継続状態','損益率','SPY損益率','対SPY差','対照損益率','対照差','対照数','最大逆行率']
+    return pd.DataFrame(records,columns=columns),skipped
+
+
+def validation_summary(events):
+    if events.empty:
+        return dict(n=0,dates=0,matched=0,avg=np.nan,median=np.nan,win=np.nan,spy=np.nan,beat=np.nan,ctrl=np.nan,matched_avg=np.nan,edge=np.nan,mae=np.nan,worst=np.nan)
+    # 1日に多数のETFが出た日を過大評価しない。主要平均は検出日ごとに均等化。
+    daily=events.groupby('検出日')[['損益率','SPY損益率']].mean()
+    matched=events.dropna(subset=['対照損益率']); md=matched.groupby('検出日')[['損益率','対照損益率']].mean()
+    return dict(n=len(events),dates=len(daily),matched=len(matched),avg=daily.損益率.mean(),median=events.損益率.median(),win=100*(events.損益率>0).mean(),spy=daily.SPY損益率.mean(),beat=100*(events.対SPY差>0).mean(),ctrl=md.対照損益率.mean(),matched_avg=md.損益率.mean(),edge=(md.損益率-md.対照損益率).mean(),mae=events.最大逆行率.mean(),worst=events.最大逆行率.min())
+
+
+def recovery_validation_display(data,prices,rs,ret,rel,day):
+    st.subheader('⑧ 改善シグナルの継続性・投資成績の検証（事後確認）')
+    st.caption('第8版の「弱さ残る・複数改善候補」を過去の各日に再現。検出後の成績を検証します。購入条件・現在の判定には反映しません。')
+    if not st.checkbox('過去の改善シグナルを検証する',value=True,key='validation_enabled'):
+        return ['【改善シグナル事後検証】表示オフ']
+    years=st.selectbox('検証期間（選択した分析日まで）',[1,3,5],index=0,format_func=lambda x:f'過去{x}年',key='validation_years')
+    fee=st.number_input('片道の想定取引コスト（bp：10bp＝0.10%）',min_value=0.0,max_value=100.0,value=10.0,step=5.0,key='validation_fee')
+    end=pd.Timestamp(day); start=end-pd.DateOffset(years=int(years))
+    if years>1:
+        with st.spinner('検証用の長期日足を取得しています…'):
+            vd,errors=sector_download(day,int(years)*366+430)
+        if 'SPY' not in vd or vd['SPY'].empty:
+            st.warning('検証用長期データの取得失敗。通常の市場診断はそのまま利用できます。'); return ['【改善シグナル事後検証】長期データ取得失敗']
+        if errors: st.warning('長期取得で不足：'+', '.join(errors))
+        data=vd; prices,rs,ret,rel,*_=sector_calculate(data,day,20)
+    if prices.index[-1]!=end:
+        st.warning('検証用SPY最終日が分析日と一致しないため検証を保留します。'); return ['【改善シグナル事後検証】最終日不一致']
+    idx=prices.index
+    if idx[0]>start-pd.Timedelta(days=400): st.warning('長期RSに必要な準備期間が十分でない可能性があります。判定可能日を確認してください。')
+    history=validation_history(data,prices,rs,ret,rel)
+    episodes=validation_episodes(history,start)
+    scope=idx[idx>=start]; total=len(scope)*len(SECTORS)
+    known=sum(int(h.loc[scope,'known'].sum()) for h in history.values())
+    full=sum(bool(all(h.loc[d,'known'] for h in history.values())) for d in scope)
+    st.caption(f'検証対象 {start.date()}〜{end.date()}｜取得 {idx[0].date()}〜{idx[-1].date()}｜全11業種判定可能日 {full}/{len(scope)}｜判定可能セクター日 {known}/{total}')
+    st.caption('取得したSPYの日足を営業日の基準とします。SPY自体の配信欠損は完全には検出できません。配当調整済みOHLCによる米ドル建て参考成績です。')
+    st.markdown('**① 改善シグナルは何日続いたか**')
+    st.metric('新規改善候補の発生件数',len(episodes))
+    st.caption('前日が判定可能かつ候補外、当日が候補に変化した日だけを新規発生とします。期間開始前からの継続や欠損直後は新規発生に含めません。')
+    pers=validation_persistence(episodes)
+    st.dataframe(pers,hide_index=True,use_container_width=True)
+    st.caption('継続日数は「弱さ残る・複数改善候補」の条件が連続で成立した日数です。強くなって弱さが解消した場合も候補終了となり、株価の悪化を意味しません。未確定・欠損は継続割合の分母から除外。')
+    current=[]
+    for t,v in history.items():
+        run=0
+        for x in reversed(v.candidate.tolist()):
+            if pd.isna(x) or not x: break
+            run+=1
+        current.append({'ETF':t,'業種':SECTORS[t],'現在の候補継続日数':run if bool(v.known.iloc[-1]) else np.nan,'現在': '候補継続中' if run else '候補外' if bool(v.known.iloc[-1]) else '不足'})
+    st.dataframe(pd.DataFrame(current).sort_values('現在の候補継続日数',ascending=False),hide_index=True,use_container_width=True)
+    lines=[f'【改善シグナル事後検証】{start.date()}〜{end.date()}／全11判定可能日 {full}/{len(scope)}／セクター日 {known}/{total}／新規発生 {len(episodes)}件／片道コスト {fee:.1f}bp', '対象：弱さ残る・複数改善候補への新規移行。翌日始値→検出から5・10・20日後の終値。候補終了≠下落。']
+    for _,r in pers.iterrows():
+        lines.append(f'{int(r.確認日数)}日継続：確認{int(r.継続確認)}／途中終了{int(r.途中終了)}／未確定・欠損{int(r["未確定・欠損"])}／判定可能{int(r.判定可能)}／割合 {r.継続割合:.1f}%'.replace('nan','不足'))
+    lines.append('現在の候補連続日数：'+'、'.join(f'{r["ETF"]} {r["現在の候補継続日数"]:.0f}日' for r in current if r['現在']=='候補継続中') if any(r['現在']=='候補継続中' for r in current) else '現在の候補連続日数：該当なし')
+    st.markdown('**② 検出後の成績｜SPY・同日の非候補セクターと比較**')
+    st.caption('検出当日の終値では買えたと仮定せず、翌営業日の始値で買付、検出から5・10・20営業日後の終値で評価。片道コストを売買両方に適用。期間末の未確定成績は集計しません。')
+    summaries=[]; datasets={}; details={}
+    for n in (5,10,20):
+        ev,sk=validation_evaluate(data,idx,history,episodes,n,float(fee)); datasets[n]=ev; details[n]=sk
+        sm=validation_summary(ev); summaries.append(dict(日数=n,**sm))
+    table=pd.DataFrame(summaries)
+    def fmt(x): return f'{x:+.2f}%' if np.isfinite(x) else '不足'
+    view=table.rename(columns={'日数':'検出後営業日','n':'評価件数','dates':'検出日数','matched':'対照比較件数','avg':'候補平均','median':'候補中央値（件）','win':'上昇割合（件）','spy':'SPY平均','beat':'SPY超過割合（件）','ctrl':'非候補平均（対応あり）','matched_avg':'候補平均（対応あり）','edge':'非候補との差（pt）','mae':'平均最大逆行（件）','worst':'最悪逆行（件）'})
+    st.dataframe(view.round(2),hide_index=True,use_container_width=True)
+    st.caption('平均損益は検出日内で均等平均した後、各検出日を均等に平均。上昇割合・中央値・逆行は各件。対照との差は同じ対照比較可能イベント・日付だけで比較したポイント差。')
+    st.caption('対照＝同日の判定可能な「弱さあり・複数改善候補外」の他セクターの均等平均。対照の価格が欠ける場合は対照比較を保留。同一ETFの保有期間が重複する新規イベントは期間別に除外。別ETF・別検出日には相関や重複が残ります。')
+    chart=table.set_index('日数')[['matched_avg','ctrl']].rename(columns={'matched_avg':'候補（対照あり）','ctrl':'同日非候補'})
+    if chart.notna().any().any(): st.bar_chart(chart)
+    for r in summaries:
+        n=r['日数']; sk=details[n]
+        text=f'{n}日後｜評価 {r["n"]}件／{r["dates"]}検出日／対照比較 {r["matched"]}件｜平均 {fmt(r["avg"])}／SPY {fmt(r["spy"])}／上昇割合 {fmt(r["win"])}／SPY超過割合 {fmt(r["beat"])}｜対照あり候補 {fmt(r["matched_avg"])}／非候補 {fmt(r["ctrl"])}／差 {r["edge"]:+.2f}pt｜平均逆行 {fmt(r["mae"])}／最悪逆行 {fmt(r["worst"])}｜除外 {sk}'.replace('nan','不足')
+        lines.append(text)
+    st.markdown('**③ 初日検出と2日連続確認後の比較**')
+    st.caption('2日連続の候補確認は2日目の引けで初めて成立し、その翌営業日始値で買付。初日までさかのぼりません。比較するイベント日・件数が異なるため、優劣を断定できません。')
+    confirmed=episodes.loc[episodes.継続日数>=2].copy()
+    if not confirmed.empty:
+        confirmed['位置']=confirmed['位置']+1
+        confirmed['発生日']=[idx[i] for i in confirmed['位置']]
+    variants=[]
+    for n in (5,10,20):
+        ce,cs=validation_evaluate(data,idx,history,confirmed,n,float(fee))
+        a=validation_summary(datasets[n]); b=validation_summary(ce)
+        variants.append({'日数':n,'初日件数':a['n'],'初日平均%':a['avg'],'初日SPY超過pt':a['avg']-a['spy'],'初日対照差pt':a['edge'],'2日確認件数':b['n'],'2日確認平均%':b['avg'],'2日確認SPY超過pt':b['avg']-b['spy'],'2日確認対照差pt':b['edge'],'2日確認対照件数':b['matched']})
+        lines.append(f'{n}日後 2日連続確認後の買付：{b["n"]}件／{b["dates"]}検出日／平均 {fmt(b["avg"])}／SPY {fmt(b["spy"])}／対照比較 {b["matched"]}件／対照差 {b["edge"]:+.2f}pt／除外 {cs}'.replace('nan','不足'))
+    st.dataframe(pd.DataFrame(variants).round(2),hide_index=True,use_container_width=True)
+    st.caption('2日確認とは弱さ残る候補が連続することで、従来の短期4条件連続成立とは別です。各期間の成績は検出・確認日から数えます。')
+    chosen=st.selectbox('詳しく見る評価期間（営業日）',[5,10,20],index=1,key='validation_detail')
+    ev=datasets[chosen]; sk=details[chosen]; sm=validation_summary(ev)
+    st.write('評価できなかった件数：'+'／'.join(f'{k} {v}' for k,v in sk.items()))
+    if sm['dates']<30 or sm['matched']<30:
+        verdict='判定保留：検出日または対照比較件数が少ない（参考基準30以上）。'
+    elif not np.isfinite(sm['edge']): verdict='判定保留：対照比較が不足。'
+    elif sm['edge']>0 and sm['avg']>sm['spy'] and sm['avg']>0: verdict='過去の対象期間では、候補の平均がSPY・同日非候補を上回り、プラスでした。'
+    else: verdict='過去の対象期間では、プラス成績とSPY・同日非候補への優位性がすべてそろってはいません。'
+    st.write('**初心者向け検証コメント：** '+verdict)
+    lines.append(f'{chosen}日後の参考評価：{verdict}')
+    st.caption('30件・30日は独自の最低参考件数であり統計的有意性の保証ではありません。過去データに合わせた条件のため、将来の有効性は別期間で検証が必要です。')
+    if not ev.empty:
+        st.markdown('**④ セクター別の事後成績**')
+        by=ev.groupby('ETF').agg(評価件数=('損益率','size'),平均損益=('損益率','mean'),上昇割合=('損益率',lambda x:100*(x>0).mean()),平均SPY差=('対SPY差','mean'),平均最大逆行=('最大逆行率','mean'))
+        st.dataframe(by.round(2),use_container_width=True)
+        annual=[]
+        for year,sub in ev.groupby(ev['検出日'].dt.year):
+            a=validation_summary(sub)
+            annual.append({'検出年':year,'評価件数':a['n'],'検出日数':a['dates'],'候補平均%':a['avg'],'SPY平均%':a['spy'],'対照比較件数':a['matched'],'対照差pt':a['edge']})
+        st.markdown('**⑤ 年ごとの成績のばらつき**')
+        st.dataframe(pd.DataFrame(annual).round(2),hide_index=True,use_container_width=True)
+        st.caption('年別は検出年による集計。年末をまたぐ取引を含む場合があります。独立した未使用データによる検証ではありません。')
+        for a in annual: lines.append(f'{chosen}日後 {a["検出年"]}年：{a["評価件数"]}件／候補平均 {fmt(a["候補平均%"])}／SPY {fmt(a["SPY平均%"])}／対照比較 {a["対照比較件数"]}件／対照差 {a["対照差pt"]:+.2f}pt'.replace('nan','不足'))
+        with st.expander('検出日ごとの成績明細（未来の結果を含む事後確認専用）'):
+            st.dataframe(ev.sort_values(['検出日','ETF'],ascending=[False,True]).round(3),hide_index=True,use_container_width=True)
+            st.download_button('検証明細CSVを保存',ev.to_csv(index=False).encode('utf-8-sig'),file_name=f'recovery_validation_{chosen}d_{end.date()}.csv',mime='text/csv',key='validation_csv')
+        for t,r in by.iterrows(): lines.append(f'{chosen}日後 {t}｜{int(r.評価件数)}件／平均 {fmt(r.平均損益)}／上昇割合 {fmt(r.上昇割合)}／SPY差 {r.平均SPY差:+.2f}pt')
+    else: st.info('この期間は評価可能なイベントがありません。期間を延ばすか、取得状況を確認してください。')
+    with st.expander('改善シグナルの継続履歴'):
+        st.dataframe(episodes.drop(columns='位置').sort_values(['発生日','ETF'],ascending=[False,True]),hide_index=True,use_container_width=True)
+    st.warning('これは単発イベントの事後研究であり、資金配分を含むポートフォリオのバックテストではありません。税・為替・実際の約定・スリッページは未反映（想定コストのみ）。条件を後から選んだことによる偏り、同時発生・時系列相関があり、将来の成績を保証しません。')
+    return lines+['事後研究専用。資金配分なし・米ドル建て・税/為替/実約定未反映。データ欠損・相関・条件選定の偏りに注意。']
+
+
 def sector_dashboard(anchor, now):
     st.title('米国11セクター｜強弱・資金の動き')
-    st.caption('統合第8版｜複数指標の同時改善ウォッチ')
+    st.caption('統合第9版｜複数指標の同時改善と事後検証')
     st.caption('SPYを米国大型株市場の基準として、配当調整済み日足を比較します。実際のETF資金流入額ではありません。')
     through=min(anchor,confirmed_through(now,'SPY'))
     period=st.radio('比較期間（営業日）',[5,20,60],index=1,horizontal=True,key='sector_period')
@@ -1235,13 +1445,14 @@ def sector_dashboard(anchor, now):
         macro_data,macro_lines=[],['市場環境：表示オフ']
     summary_lines=integrated_market_display(market_diagnosis(prices,ret,metrics,table,macro_data))
     recovery_lines=market_recovery_display(data,prices,ret,rel,macro_data,metrics)
+    validation_lines=recovery_validation_display(data,prices,rs,ret,rel,day)
     st.markdown('**ChatGPTへの相談文（コピー）**')
     lines=[f'【米国11セクター比較・相談】 選択日 {anchor}／SPY最終日 {day}／{period}営業日／比較可能 {count}/11',f'SPY {market_return:+.2f}%' if np.isfinite(market_return) else 'SPY不足','株価上昇かつ市場より強い：'+names(pos),'市場より強いが株価上昇なし：'+names(defensive),'市場より弱い：'+names(weak),'買い圧力も一致：'+names(pressure), 'RS勢い改善：'+names(improving),'RS勢い悪化：'+names(worsening),'RS勢いほぼ横ばい：'+names(flat),notice,*macro_lines]
     for t,row in table.iterrows():
         lines.append(f'{t} {row["業種"]}｜株価 {row["株価変化"]:+.2f}%｜RS {row["RS変化"]:+.2f}%｜5日前比 {row["RS勢い変化"]:+.2f}pt（{row["RS勢い判定"]}）｜CMF {row.CMF20:+.3f}（{row["CMF判定"]}）｜{row["状態"]}｜データ日 {row["データ最終日"]}'.replace('nan','不足'))
         v=metrics[t]
         lines.append(f'  局面：{row["局面"]}｜理由：{row["局面理由"]}｜次：{row["次の条件"]}｜確定週 {v["week"]}｜終値 {v["close"]:.2f}｜20/50/200日線 {v["ma20"]:.2f}/{v["ma50"]:.2f}/{v["ma200"]:.2f}｜30週線 {v["wma"]:.2f}｜直近4確定週が30週線超 {"成立" if v["above4"]==1 else "未成立" if v["above4"]==0 else "不足"}｜前週比 {v["w1"]:+.2f}%｜4週前比 {v["w4"]:+.2f}%｜5日株価 {v["ret5"]:+.2f}%｜20日株価 {v["ret20"]:+.2f}%｜20日RS {v["rs20"]:+.2f}%｜RS平均乖離 {v["gap"]:+.2f}%｜RS勢い {v["delta"]:+.2f}pt｜長期RS {v["longrs"]:+.2f}%｜CMF5日前差 {v["cmf_delta"]:+.3f}'.replace('nan','不足'))
-    st.code('\n'.join(lines+summary_lines+recovery_lines+['相談：市場の強弱とセクターの変化を解説してください。']),language=None)
+    st.code('\n'.join(lines+summary_lines+recovery_lines+validation_lines+['相談：市場の強弱とセクターの変化、改善シグナルの検証成績を解説してください。']),language=None)
 
 
 if page=="米国11セクター比較":
