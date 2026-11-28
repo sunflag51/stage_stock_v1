@@ -481,7 +481,7 @@ def compare_prices(stock, market_close, sessions, previous_us_close=False):
     else:
         paired = pd.concat([stock, market_close], axis=1, join="inner")
         paired["market_day"] = paired.index
-    history = paired.dropna()
+    history = paired.dropna().loc[lambda x: (x.stock > 0) & (x.market > 0)]
     pairs = history.tail(sessions).copy()
     if len(pairs) < 2:
         return pairs
@@ -492,7 +492,71 @@ def compare_prices(stock, market_close, sessions, previous_us_close=False):
     # Include earlier sessions so the first visible date can have a full average.
     pairs["rs"] = rs.reindex(pairs.index)
     pairs["rs_ma20"] = rs.rolling(20, min_periods=20).mean().reindex(pairs.index)
+    pairs["rs_change20"] = (rs / rs.shift(20) - 1).mul(100).reindex(pairs.index)
+    pairs["stock_change20"] = (history.stock / history.stock.shift(20) - 1).mul(100).reindex(pairs.index)
+    pairs["market_change20"] = (history.market / history.market.shift(20) - 1).mul(100).reindex(pairs.index)
     return pairs
+
+
+def relative_context(daily, market_close, as_of, previous_us_close=False):
+    # Use identical date alignment to the daily RS chart, and only completed weeks.
+    daily = daily.loc[:pd.Timestamp(as_of)]
+    market_close = market_close.loc[:pd.Timestamp(as_of)]
+    paired = compare_prices(daily.Close, market_close, len(daily), previous_us_close)
+    if len(paired) < 2:
+        return pd.Series(dtype=float), pd.Series(dtype=float), []
+    ratio = paired.stock / paired.market
+    weekly = ratio.resample("W-FRI").last().loc[:pd.Timestamp(as_of)]
+    if len(weekly) and paired.index[0].weekday() != 0:
+        weekly = weekly.iloc[1:]
+    mansfield = (weekly / weekly.rolling(52, min_periods=52).mean() - 1) * 100
+    # CMF is based on the position of the close within the daily range, weighted by volume.
+    volume = daily.Volume.where(daily.Volume > 0)
+    span = daily.High - daily.Low
+    multiplier = ((2 * daily.Close - daily.High - daily.Low) / span.where(span > 0)).where(span != 0, 0)
+    multiplier = multiplier.where(span >= 0).clip(-1, 1)
+    cmf = (multiplier * volume).rolling(20, min_periods=20).sum() / volume.rolling(20, min_periods=20).sum()
+    r = paired.iloc[-1]
+    lines = []
+    if paired.index[-1] != daily.index[-1]:
+        lines.append(f"市場比較の最終日は {paired.index[-1].date()} です。分析日と異なるため、最新の総合評価は保留します。")
+    if pd.notna(r.rs_change20):
+        a, b, rel = r.stock_change20, r.market_change20, r.rs_change20
+        lines.append(f"直近20営業日（比較可能日）：銘柄 {a:+.2f}％、市場 {b:+.2f}％、RS変化 {rel:+.2f}％。")
+        if rel > 0 and a > 0:
+            lines.append("株価が上昇し、市場よりも強い動きです。")
+        elif rel > 0 and a <= 0:
+            lines.append("市場より強いものの、株価自体は上昇していません。下落への抵抗力と、資金流入は別です。")
+        elif rel < 0:
+            lines.append("直近20営業日では市場より弱い動きです。")
+        else:
+            lines.append("直近20営業日の相対強度は横ばいです。")
+    else:
+        lines.append("20営業日前との比較に必要なデータが不足しています。")
+    if pd.notna(r.rs_ma20):
+        gap = (r.rs / r.rs_ma20 - 1) * 100
+        lines.append(f"短期RS：20日平均との乖離 {gap:+.2f}％（{'平均より上' if gap > 0 else '平均より下' if gap < 0 else '平均と同じ'}）。")
+    m = mansfield.iloc[-1] if len(mansfield) else np.nan
+    if pd.notna(m):
+        lines.append(f"長期RS（{mansfield.index[-1].date()}終了週）：{m:+.2f}％。過去52週の相対強度平均より{'上' if m > 0 else '下' if m < 0 else '同じ水準'}です。")
+    else:
+        lines.append("長期RS：連続52週の比較データが不足しています。")
+    c = cmf.iloc[-1] if len(cmf) else np.nan
+    if pd.notna(c):
+        pressure = '買い圧力優勢' if c > .05 else '売り圧力優勢' if c < -.05 else '中立圏'
+        lines.append(f"CMF20：{c:+.3f}（{pressure}）。実際の資金流入額ではありません。")
+    else:
+        lines.append("CMF20：出来高データ不足のため判定保留。")
+    if paired.index[-1] == daily.index[-1] and all(pd.notna(v) for v in (r.rs_change20, r.stock_change20, r.rs_ma20, m, c)):
+        if r.rs_change20 > 0 and r.stock_change20 > 0 and r.rs > r.rs_ma20 and m > 0 and c > .05:
+            lines.append("総合：株価上昇・短期と長期の相対強度・買い圧力がそろっています。資金流入を示唆する状態ですが、購入確定ではありません。")
+        elif r.rs_change20 < 0 and r.rs < r.rs_ma20 and m < 0 and c < -.05:
+            lines.append("総合：相対的な弱さと売り圧力が重なっています。")
+        else:
+            lines.append("総合：指標の方向がそろっていません。強さと出来高を分けて確認してください。")
+    else:
+        lines.append("総合：必要なデータがそろうまで判定保留です。")
+    return mansfield, cmf, lines
 
 
 def render_comparison(pairs, symbol, benchmark, us):
@@ -582,6 +646,7 @@ prior_us = not us and benchmark=="SPY"
 if prior_us:
     st.caption("日本株は円、SPYはドルでの値動きを比較します。東京の終値に、その時点で確定済みの米国終値を合わせます。")
 rs_summary = ""
+relative_lines = []
 try:
     bench_close = load(benchmark, anchor, confirmed_through(now, benchmark)).Close.loc[:d.index[-1]]
     pairs = compare_prices(d.Close,bench_close,sessions,prior_us)
@@ -594,6 +659,28 @@ if len(pairs)>=2:
     st.caption(f"{rs_summary}。RSが100より上なら、表示初日からの騰落率が市場を上回っています。紫の実線が緑の破線より上なら、その日のRSは直近20営業日の平均を上回っています。グラフにカーソルを合わせるかタップすると、その日の平均との差を確認できます。")
 else:
     st.caption("比較できる終値が2日分そろうと、価格比較とRSを表示します。")
+if len(pairs) >= 2:
+    mansfield, cmf, relative_lines = relative_context(d, bench_close, min(max(day, anchor), cutoff), prior_us)
+    st.markdown("**市場との比較・出来高から見た現在の状態**")
+    for sentence in relative_lines:
+        st.write(sentence)
+    st.caption("判定は参考情報です。CMFの±0.05はノイズを減らすための本アプリの設定であり、売買条件には加えていません。")
+    st.markdown("**長期の相対強度：マンスフィールドRS（週足）**")
+    if mansfield.notna().any():
+        graph = mansfield.tail(52).to_frame("マンスフィールドRS（％）")
+        graph["基準 0％"] = 0.0
+        st.line_chart(graph)
+        st.caption("0より上は過去52週のRS平均より強い状態、0より下は弱い状態です。表示期間の初日を100にするRSとは別の基準です。")
+    else:
+        st.info("52週分の確定週足が必要です。")
+    st.markdown("**買い・売り圧力：CMF20（日足）**")
+    if cmf.notna().any():
+        graph = cmf.tail(sessions).to_frame("CMF20")
+        graph["基準 0"] = 0.0
+        st.line_chart(graph)
+        st.caption("プラスは買い圧力、マイナスは売り圧力の目安です。窓開けなどで株価と逆方向に動く場合もあります。")
+    else:
+        st.info("有効な出来高を含む20日分の日足が必要です。")
 volume_ratio = f"{r['出来高比']:.2f}倍" if pd.notna(r['出来高比']) else "未取得"
 cmf_text = f"{r.CMF:+.2f}" if pd.notna(r.CMF) else "未取得"
 st.write(f"出来高：過去20日平均比 {volume_ratio}　｜　CMF20：{cmf_text}")
@@ -744,6 +831,7 @@ report_lines = [
 ]
 if rs_summary:
     report_lines.append(rs_summary)
+    report_lines.extend(relative_lines)
 report_lines.extend(zone_lines or [no_zone])
 if line is not None:
     report_lines.append(f"谷を結んだ線の現在値：{line.iloc[-1]:.2f}")
