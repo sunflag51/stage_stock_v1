@@ -12,7 +12,7 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較","第2ステージ限定・5年検証"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第11版：第2ステージ限定ルール・5年資産検証")
+    st.caption("統合第13版：上昇確認・高値追い防止・決算前の手仕舞い")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -1539,7 +1539,7 @@ def combined_validation_display(data,prices,rs,ret,rel,episodes,start,fee):
 
 def sector_dashboard(anchor, now):
     st.title('米国11セクター｜強弱・資金の動き')
-    st.caption('統合第11版｜従来の市場比較（第10版研究を保持）')
+    st.caption('統合第13版｜上昇確認を最優先。従来の市場比較・研究は保持')
     st.caption('SPYを米国大型株市場の基準として、配当調整済み日足を比較します。実際のETF資金流入額ではありません。')
     through=min(anchor,confirmed_through(now,'SPY'))
     period=st.radio('比較期間（営業日）',[5,20,60],index=1,horizontal=True,key='sector_period')
@@ -1567,7 +1567,8 @@ def sector_dashboard(anchor, now):
     if count<11: st.warning(f'比較可能 {count}/11業種。欠損があるため全11業種の順位は確定しません。以下は比較可能銘柄のみの暫定順です。')
     if errors:
         with st.expander('取得できなかった銘柄'): st.write(errors)
-    st.subheader('① 市場全体と強い・弱いセクター')
+    confirmation_lines=confirmation_sector_display(data,prices)
+    st.subheader('参考：市場全体と強い・弱いセクター')
     st.metric(f'SPYの{period}営業日騰落率',f'{market_return:+.2f}%' if np.isfinite(market_return) else '不足')
     pos=table[ok & (table['株価変化']>0) & (table['RS変化']>0)]
     defensive=table[ok & (table['株価変化']<=0) & (table['RS変化']>0)]
@@ -1645,7 +1646,7 @@ def sector_dashboard(anchor, now):
         lines.append(f'{t} {row["業種"]}｜株価 {row["株価変化"]:+.2f}%｜RS {row["RS変化"]:+.2f}%｜5日前比 {row["RS勢い変化"]:+.2f}pt（{row["RS勢い判定"]}）｜CMF {row.CMF20:+.3f}（{row["CMF判定"]}）｜{row["状態"]}｜データ日 {row["データ最終日"]}'.replace('nan','不足'))
         v=metrics[t]
         lines.append(f'  局面：{row["局面"]}｜理由：{row["局面理由"]}｜次：{row["次の条件"]}｜確定週 {v["week"]}｜終値 {v["close"]:.2f}｜20/50/200日線 {v["ma20"]:.2f}/{v["ma50"]:.2f}/{v["ma200"]:.2f}｜30週線 {v["wma"]:.2f}｜直近4確定週が30週線超 {"成立" if v["above4"]==1 else "未成立" if v["above4"]==0 else "不足"}｜前週比 {v["w1"]:+.2f}%｜4週前比 {v["w4"]:+.2f}%｜5日株価 {v["ret5"]:+.2f}%｜20日株価 {v["ret20"]:+.2f}%｜20日RS {v["rs20"]:+.2f}%｜RS平均乖離 {v["gap"]:+.2f}%｜RS勢い {v["delta"]:+.2f}pt｜長期RS {v["longrs"]:+.2f}%｜CMF5日前差 {v["cmf_delta"]:+.3f}'.replace('nan','不足'))
-    st.code('\n'.join(lines+summary_lines+recovery_lines+validation_lines+['相談：市場の強弱とセクターの変化、改善シグナルと統合検証の成績を解説してください。']),language=None)
+    st.code('\n'.join(confirmation_lines+lines+summary_lines+recovery_lines+validation_lines+['相談：市場の強弱とセクターの変化、改善シグナルと統合検証の成績を解説してください。']),language=None)
 
 
 # ---------- 第11版：第2ステージ限定（独立した資産検証） ----------
@@ -1826,7 +1827,178 @@ def stage2_dashboard(anchor,now):
     st.code('\n'.join(lines),language=None)
 
 
+# ---------- 第12版：上昇確認・日週足の矛盾・決算前の手仕舞い ----------
+def confirmation_cloud(q):
+    # 26 bars forward on the chart = past values shifted into the current row.
+    def mid(n): return (q.High.rolling(n,min_periods=n).max()+q.Low.rolling(n,min_periods=n).min())/2
+    a=((mid(9)+mid(26))/2).shift(26); b=mid(52).shift(26)
+    return pd.DataFrame({'終値':q.Close,'雲上限':pd.concat([a,b],axis=1).max(axis=1,skipna=False),'雲下限':pd.concat([a,b],axis=1).min(axis=1,skipna=False)},index=q.index)
+
+
+def confirmation_week(q):
+    g=q.resample('W-FRI'); w=g.agg({'High':'max','Low':'min','Close':'last'})
+    good=q[['High','Low','Close']].notna().all(axis=1).resample('W-FRI').sum().eq(g.size())&g.size().gt(0)
+    w=w.where(good,axis=0).loc[:q.index[-1]]
+    if q.index[0].weekday()!=0: w=w.iloc[1:]
+    return w
+
+
+def confirmation_trend(q, bench=None):
+    # None=unknown, False=failed. Preserve gaps on the reference trading calendar.
+    if q is None or q.empty: return None
+    q=q.copy(); valid=stage2_price_valid(q); q=q.where(valid,axis=0)
+    p=q.Close; w=confirmation_week(q); dc=confirmation_cloud(q); wc=confirmation_cloud(w)
+    stage=stage2_series(p).iloc[-1]; close=p.iloc[-1]; ma50=p.rolling(50).mean(); m=ma50.iloc[-1]; prev=ma50.shift(5).iloc[-1]; ret=(p/p.shift(20)-1).iloc[-1]*100
+    def flag(vals, test): return bool(test) if all(np.isfinite(v) for v in vals) else None
+    def cloud_check(frame, value):
+        top=frame['雲上限'].iloc[-1] if len(frame) else np.nan; low=frame['雲下限'].iloc[-1] if len(frame) else np.nan
+        return flag([value,top,low],value>top),top,low
+    dw,dt,dl=cloud_check(dc,close); ww,wt,wl=cloud_check(wc,w.Close.iloc[-1] if len(w) else np.nan)
+    # Also compare current daily close against the last confirmed weekly cloud, to detect deterioration within the week.
+    curw=flag([close,wt],close>wt)
+    checks={'第2ステージ（確定週）':None if pd.isna(stage.stage) else bool(stage.stage),'週足終値が雲の上':ww,'現在値が確定週の雲の上':curw,'日足終値が雲の上':dw,'50日線より上・50日線上向き':flag([close,m,prev],close>m and m>prev),'20日株価プラス':flag([ret],ret>0)}
+    cm=sector_cmf(q).iloc[-1]; checks['CMF売り圧力警戒なし']=flag([cm],cm>=-.05)
+    rr=np.nan
+    if bench is not None:
+        b=bench.reindex(p.index); ratio=p/b.where(b>0); rr=(ratio/ratio.shift(20)-1).where(ratio.rolling(21).count().eq(21)).iloc[-1]*100
+        checks['20日RSプラス']=flag([rr],rr>0)
+    dc['50日線']=ma50; wc['30週線']=w.Close.rolling(30).mean()
+    return dict(checks=checks,close=close,stage=stage,dc=dc,wc=wc,dt=dt,dl=dl,wt=wt,wl=wl,week=str(w.index[-1].date()) if len(w) else '不足',ret=ret,rs=rr,cmf=cm,ma50=m,day=str(q.index[-1].date()))
+
+
+def confirmation_status(checks):
+    if any(v is None for v in checks.values()): return '判定保留'
+    return '上昇確認済み' if all(checks.values()) else '上昇確認待ち'
+
+
+def confirmation_text(x):
+    return '未確認' if x is None else '成立' if x else '未成立'
+
+
+def confirmation_position(c,top,bottom):
+    if not all(np.isfinite(v) for v in (c,top,bottom)): return 'データ不足'
+    return '雲の上' if c>top else '雲の下（頭上に雲）' if c<bottom else '雲の中・境界'
+
+
+def confirmation_graph(frame, ma, n=60):
+    # White chart, continuous cloud fill only for adjacent valid observations.
+    z=frame.tail(n); vals=z.to_numpy(dtype=float); good=vals[np.isfinite(vals)]
+    if len(z)<2 or not len(good): return
+    lo=float(good.min()); hi=float(good.max()); span=max(hi-lo,abs(hi)*.01,.001)
+    def x(i): return 12+288*i/(len(z)-1)
+    def y(v): return 190-170*(v-lo)/span
+    parts=['<svg viewBox="0 0 360 225" style="width:100%;max-width:750px" xmlns="http://www.w3.org/2000/svg">','<rect width="360" height="225" fill="white"/>']
+    for a in (0,.25,.5,.75,1):
+        v=lo+span*a; yy=y(v); parts.append(f'<path d="M12 {yy:.2f} H300" stroke="#e5e7eb"/><text x="305" y="{yy+4:.2f}" font-size="9" fill="#222">{v:.1f}</text>')
+    top=z['雲上限'].to_numpy(); low=z['雲下限'].to_numpy()
+    for i in range(1,len(z)):
+        if np.isfinite([top[i-1],top[i],low[i-1],low[i]]).all():
+            pts=' '.join(f'{xx:.2f},{yy:.2f}' for xx,yy in [(x(i-1),y(top[i-1])),(x(i),y(top[i])),(x(i),y(low[i])),(x(i-1),y(low[i-1]))]); parts.append(f'<polygon points="{pts}" fill="#c4b5fd" opacity=".62"/>')
+    for col,color in [('雲上限','#8b5cf6'),('雲下限','#8b5cf6'),(ma,'#2563eb'),('終値','#111827')]:
+        v=z[col].to_numpy()
+        for i in range(1,len(z)):
+            if np.isfinite([v[i-1],v[i]]).all(): parts.append(f'<path d="M{x(i-1):.2f} {y(v[i-1]):.2f} L{x(i):.2f} {y(v[i]):.2f}" stroke="{color}" stroke-width="{2 if col=="終値" else 1}" fill="none"/>')
+    parts.append(f'<text x="12" y="209" font-size="10" fill="#222">{z.index[0].date()}</text><text x="300" y="209" text-anchor="end" font-size="10" fill="#222">{z.index[-1].date()}</text></svg>')
+    embed_html('<body style="margin:0;background:white">'+''.join(parts),height=240,scrolling=False)
+
+
+def confirmation_sector_rows(data,prices):
+    out={}
+    for t in SECTORS:
+        f=data.get(t)
+        out[t]=confirmation_trend(f.reindex(prices.index),prices.SPY) if f is not None else None
+    return out
+
+
+def confirmation_sector_display(data,prices):
+    st.subheader('① 新・上昇確認セクター（購入先の絞り込み）')
+    st.caption('第2ステージ＋日足・週足の雲＋上向き50日線＋20日株価・対SPYのRSプラス＋CMF−0.05以上。すべて成立したものだけ上昇確認済み。早期改善と購入先の確認は別です。')
+    results=confirmation_sector_rows(data,prices); rows=[]; lines=['【第12版・セクター上昇確認】']
+    for t,a in results.items():
+        checks=a['checks'] if a else {'データ取得':None}; status=confirmation_status(checks)
+        failed='、'.join(k+'：'+confirmation_text(v) for k,v in checks.items() if v is not True) or 'なし'
+        rows.append({'ETF':t,'業種':SECTORS[t],'上昇確認':status,'第2ステージ':confirmation_text(checks.get('第2ステージ（確定週）')),'週足の雲':confirmation_text(checks.get('週足終値が雲の上')),'日足の雲':confirmation_text(checks.get('日足終値が雲の上')),'20日RS%':a['rs'] if a else np.nan,'未成立・未確認':failed})
+        lines.append(f'{t} {SECTORS[t]}｜{status}｜{failed}'+(f'｜確定週 {a["week"]}／週雲上限 {a["wt"]:.2f}／日雲上限 {a["dt"]:.2f}／終値 {a["close"]:.2f}' if a else ''))
+    table=pd.DataFrame(rows); good=table.loc[table['上昇確認']=='上昇確認済み','ETF'].tolist()
+    st.write('**上昇確認済み：** '+('、'.join(good) if good else 'なし（無理に選ばない）'))
+    st.dataframe(table,hide_index=True,use_container_width=True)
+    focus=st.selectbox('雲と株価を確認するセクター',list(SECTORS),key='v12_sector_cloud')
+    a=results[focus]
+    if a:
+        st.write('週足（確定週）'); confirmation_graph(a['wc'],'30週線',52)
+        st.write('日足'); confirmation_graph(a['dc'],'50日線',80)
+        st.caption('黒＝終値、紫＝雲、青＝移動平均線。雲は先行スパンを26本先にずらした現在位置。週足は金曜ラベル確定分のみ。')
+    return lines
+
+
+def confirmation_deadline(day, earnings, before, minimum):
+    if earnings is None: return None,None,None
+    deadline=earnings-timedelta(days=before)
+    while deadline.weekday()>=5: deadline-=timedelta(days=1)
+    remaining=(deadline-day).days
+    return deadline,remaining,remaining>=minimum
+
+
+def confirmation_personal(d,day,us,symbol,now):
+    st.subheader('第12版｜購入前の確認（騙し・決算リスクを減らす）')
+    st.caption('上昇が明確になるまで待つ方針。追加条件は独自の保守的な初期設定で、検証済みの優位性ではありません。')
+    k='v12_'+symbol+'_'+str(day)+'_'; sector=None; bench=None; sec=None; market_ok=None
+    try:
+        b=load('SPY' if us else '1306.T',day,day).loc[:pd.Timestamp(day)]
+        if b.index[-1].date()==day:
+            bench=b.Close; m50=bench.rolling(50).mean().iloc[-1]; m200=bench.rolling(200).mean().iloc[-1]; r20=(bench/bench.shift(20)-1).iloc[-1]*100
+            if np.isfinite([m50,m200,r20]).all(): market_ok=bool(bench.iloc[-1]>m50 and bench.iloc[-1]>m200 and r20>0)
+    except Exception: pass
+    if us:
+        selected=st.selectbox('所属セクター（企業情報で確認して選択）',['未確認',*SECTORS],format_func=lambda t:t+' '+SECTORS[t] if t in SECTORS else t,key=k+'sector')
+        if selected in SECTORS and st.checkbox('この銘柄の所属セクターを分析日時点の情報で確認済み',key=k+'sector_verified'):
+            sector=selected
+            try:
+                if bench is not None: sec=confirmation_trend(load(sector,day,day).reindex(bench.index),bench)
+            except Exception: pass
+    else: st.info('日本株の所属業種ETFの対応表は未実装です。この版ではセクター確認を保留し、新規購入条件成立にしません。')
+    q=d.reindex(bench.index[bench.index>=d.index[0]]) if bench is not None else d
+    a=confirmation_trend(q)
+    checks=dict(a['checks']) if a else {'個別株データ':None}
+    if bench is None: checks['市場データ同日確認']=None
+    checks['所属セクターの上昇確認']=None if sec is None or any(v is None for v in sec['checks'].values()) else all(sec['checks'].values())
+    # Market context is a configurable separate gate, default ON for conservative entry.
+    require_market=st.checkbox('市場全体も上昇確認（50・200日線超、20日株価プラス）を必須にする',value=True,key=k+'market')
+    if require_market: checks['市場全体の上昇確認']=market_ok
+    st.write('**決算前の手仕舞い予定**')
+    confirmed=st.checkbox('企業IR等で次回決算日を確認済み（過去日分析では当時公表済みの日付のみ）',key=k+'earn_known')
+    earnings=None
+    if confirmed:
+        entered=st.text_input('確認した決算発表日（YYYY-MM-DD・取引所の日付）',value='',key=k+'earn')
+        try: earnings=datetime.strptime(entered.strip(),'%Y-%m-%d').date()
+        except ValueError: st.warning('決算発表日をYYYY-MM-DDで入力してください。')
+    before=st.number_input('決算の何暦日前までに手仕舞うか',min_value=1,max_value=30,value=3,key=k+'before')
+    minimum=st.number_input('購入に必要な手仕舞い期限までの最低残り暦日',min_value=1,max_value=60,value=7,key=k+'minimum')
+    deadline,remaining,earn_ok=confirmation_deadline(day,earnings,int(before),int(minimum)); checks['決算前に取引できる日数']=earn_ok
+    if deadline is not None: st.write(f'決算 {earnings}／手仕舞い期限 {deadline}／あと {remaining} 暦日。休場ならそれより前の取引日までに手仕舞う。決算日変更は再確認。')
+    else: st.warning('決算日未確認：購入判定保留。企業IRで確認してください。')
+    st.caption('初期設定は決算3暦日前までに手仕舞い、期限まで7暦日以上ある場合のみ新規購入。曜日のみ補正、取引所の祝日・発表時刻は自動確認しません。最高値の予測ではありません。翌営業日に買う場合は、実際の始値・残り日数・条件を再確認してください。')
+    st.write('市場全体：'+confirmation_text(market_ok)+'／所属セクター：'+(sector or '未確認'))
+    if a:
+        st.write(f'**週足（{a["week"]}）**：{confirmation_position(float(a["wc"]["終値"].iloc[-1]) if len(a["wc"]) else np.nan,a["wt"],a["wl"])}／雲上限 {a["wt"]:.2f}／現在値 {a["close"]:.2f}')
+        confirmation_graph(a['wc'],'30週線',52)
+        st.write(f'**日足（{a["day"]}）**：{confirmation_position(a["close"],a["dt"],a["dl"])}／雲上限 {a["dt"]:.2f}')
+        confirmation_graph(a['dc'],'50日線',80)
+        st.caption('黒＝終値、紫＝雲、青＝移動平均線。週足の雲は最後の確定週の位置を使用。日足・週足の矛盾を確認します。')
+        if a['checks'].get('日足終値が雲の上') is True and a['checks'].get('週足終値が雲の上') is False: st.error('日足は良好でも週足の雲が抵抗になる可能性：新規購入を見送る条件です。')
+    if sec:
+        with st.expander('所属セクターの判断理由'):
+            st.write(f'{sector}：{confirmation_status(sec["checks"])}／20日株価 {sec["ret"]:+.2f}%／RS {sec["rs"]:+.2f}%')
+            for n,v in sec['checks'].items(): st.write(n+'：'+confirmation_text(v))
+    for n,v in checks.items(): st.write(('✅ ' if v is True else '⏸️ ' if v is None else '⚠️ ')+n+'：'+confirmation_text(v))
+    lines=['【第12版・上昇確認と決算前手仕舞い】',f'所属セクター {sector or "未確認"}／市場必須 {require_market}／市場 {confirmation_text(market_ok)}',f'決算 {earnings or "未確認"}／手仕舞い期限 {deadline or "未確認"}／残り暦日 {remaining}／設定 {before}日前・最低{minimum}日',*(n+'：'+confirmation_text(v) for n,v in checks.items())]
+    if a: lines.append(f'個別株 日雲上限 {a["dt"]:.2f}／週雲上限 {a["wt"]:.2f}／確定週 {a["week"]}／現在値 {a["close"]:.2f}')
+    if sec: lines+=['所属セクター '+n+'：'+confirmation_text(v) for n,v in sec['checks'].items()]
+    return checks,lines,deadline,remaining,a,sec
+
+
 if page=="第2ステージ限定・5年検証":
+    st.warning("第11版の旧ルール検証です。第12・13版の雲・所属セクター・決算前手仕舞い・新エントリーは未検証です。")
     stage2_dashboard(anchor,now)
     st.stop()
 
@@ -2467,7 +2639,7 @@ if len(pairs) >= 2:
     st.markdown("**市場との比較・出来高から見た現在の状態**")
     for sentence in relative_lines:
         st.write(sentence)
-    st.caption("CMFの±0.05は独自設定です。新規購入の必須条件ではなく、保有中の警戒判定には使用します。")
+    st.caption("CMFの±0.05は独自設定です。第12版では−0.05以上を新規購入前の確認に使用し、保有中は警戒材料にします。")
     st.markdown("**長期の相対強度：マンスフィールドRS（週足）**")
     if mansfield.notna().any():
         graph = mansfield.tail(52).to_frame("マンスフィールドRS（％）")
@@ -2498,57 +2670,133 @@ if us:
     except Exception: fx=None
     if fx: st.caption(f"換算 1ドル＝{fx:.2f}円")
     else: st.warning("ドル円を取得できません。株数を計算するには手入力してください。")
-def assess_method(method, signal, entry, stop, cap, qty):
-    close = f"{r.Close:.2f}{currency}"
-    if method == "押し目":
-        if signal == "接近待ち":
-            return "待ち", zone_lines[0] if zone_lines else no_zone
-        support = "・".join(name for name, hit in (("20日線", mhit), ("谷を結ぶ線", lhit)) if hit)
-        threshold = f"{d.High.iloc[-2]:.2f}{currency}"
-        if signal == "接近・反発待ち":
-            gap = max(0, d.High.iloc[-2] - r.Close)
-            remaining = f"前日高値まであと{price_gap(gap, r.Close, currency)}の上昇" if gap else "前日高値と同値"
-            return "監視", f"{support}に接近済み。終値{close}は{remaining}。反発の条件は前日高値{threshold}を終値で超えることです。"
-        confirmed = f"{support}に接近し、終値{close}が前日の高値{threshold}を超えました。"
+confirmation_checks,confirmation_report,earn_deadline,earn_remaining,personal_trend,selected_sector_trend=confirmation_personal(d,day,us,symbol,now)
+
+def entry13_setups(d, us=False):
+    """Strict price setups using only rows available at the signal close."""
+    names=('押し目','好条件の上抜け')
+    def empty(reason, status='判定保留'):
+        return dict(status=status, reason=reason, level=None, floor=None, cap=None, stop=None, resistance=None, detail='')
+    out={n:empty('有効な日足125本が必要です。') for n in names}
+    if len(d)<125: return out
+    q=d.tail(125).copy()
+    if not stage2_price_valid(q).all():
+        return {n:empty('直近125本のOHLCに欠損・異常があります。') for n in names}
+    c=q.Close; high=q.High; low=q.Low; o=q.Open; last=float(c.iloc[-1]); prev=float(high.iloc[-2]);
+    ma20=c.rolling(20).mean(); ma50=c.rolling(50).mean()
+    tr=pd.concat([high-low,(high-c.shift()).abs(),(low-c.shift()).abs()],axis=1).max(axis=1)
+    atr=float(tr.iloc[-15:-1].mean())
+    bullish=bool(last>o.iloc[-1] and last>prev and high.iloc[-1]>low.iloc[-1] and (last-low.iloc[-1])/(high.iloc[-1]-low.iloc[-1])>=.6)
+    def result(level, floor, cap, stop, resistance, detail, signal, why):
+        if resistance is not None:
+            # Require 1.5R of room to the known prior high; cap adjusted accordingly.
+            cap=min(cap,(resistance+1.5*stop)/2.5)
+        cap=min(cap,stop/.95)  # maximum initial loss width 5%, before gaps/costs
+        status='購入候補' if signal and floor<=last<=cap and stop<floor else '監視'
+        if signal and (last>cap or cap<floor or stop>=floor):
+            status='見送り'; why+='／高値追い・損失幅・上値余地のいずれかが上限外。'
+        elif signal and last<floor: why+='／反発水準未回復。'
+        return dict(status=status,reason=why,level=float(level),floor=float(floor),cap=float(cap),stop=float(stop),resistance=resistance,detail=detail)
+    # Pullback: touch within 1% of an upward MA, close above it, then rebound within 3 bars.
+    options=[]
+    for label,m in [('20日線',ma20),('50日線',ma50)]:
+        level=float(m.iloc[-1]);
+        if not level>m.iloc[-6]: continue
+        for j in range(len(q)-3,len(q)):
+            base=float(m.iloc[j]);
+            if not base>m.iloc[j-5] or not .99*base<=low.iloc[j]<=1.01*base or not (c.iloc[j:]>=m.iloc[j:]).all(): continue
+            stop=float(low.iloc[j:].min())*.998
+            resistance=float(high.iloc[j-20:j].max())
+            floor=max(level,prev); cap=min(level*1.02,prev*1.01,level+atr)
+            options.append(result(level,floor,cap,stop,resistance,f'{label}・接近日 {q.index[j].date()}／直近20本の接近前高値 {resistance:.2f}',bullish,'支持線接近後、陽線・前日高値超・日中上側40%で引ける確認。' if bullish else '支持線に接近済み。陽線・前日高値超・日中上側40%の反発待ち。'))
+    if options:
+        rank={'購入候補':0,'監視':1,'見送り':2}; out[names[0]]=min(options,key=lambda x:(rank[x['status']],abs(last-x['level'])))
     else:
-        if signal == "形状待ち":
-            return "待ち", "カップと取っ手の形がまだそろっていません。"
-        if signal == "下限割れ":
-            return "待ち", f"終値{close}が取っ手の下限{p['lower']:.2f}{currency}を割りました。次の形が整うのを待ちます。"
-        level = max(p["upper"], p["rim"])
-        if signal in ("取っ手候補", "圧縮・監視", "取っ手上限のみ突破"):
-            return "監視", f"{signal}。終値{close}が上抜け水準{level:.2f}{currency}を超えるか確認します。"
-        confirmed = f"終値{close}が取っ手上限とカップ左側の高値の両方（上抜け水準{level:.2f}{currency}）を超えました。"
+        levels=[f'{n} {m.iloc[-1]:.2f}' for n,m in [('20日線',ma20),('50日線',ma50)] if m.iloc[-1]>m.iloc[-6]]
+        out[names[0]]=empty('上向き支持線への接近待ち。'+('／'.join(levels) or '上向き支持線なし')+'（安値±1%以内）','待ち')
+    # Breakout: tight 10-day base, prior 20-day high; normal-session volume required on breakout.
+    # Retest at most five sessions later: no intervening close below pivot.
+    breaks=[]; missing_volume=False
+    for j in range(len(q)-6,len(q)):
+        pivot=float(high.iloc[j-20:j].max()); base_low=float(low.iloc[j-10:j].min()); width=float(high.iloc[j-10:j].max()/base_low-1)
+        if width>.08 or c.iloc[j]<=pivot or c.iloc[j]<=o.iloc[j] or high.iloc[j]<=low.iloc[j] or (c.iloc[j]-low.iloc[j])/(high.iloc[j]-low.iloc[j])<.7: continue
+        if us and us_short_session(q.index[j]): continue
+        hist=q.iloc[:j]; hist=hist.loc[[not us_short_session(x) for x in hist.index]] if us else hist
+        vv=hist.Volume.tail(20); vol=q.Volume.iloc[j]
+        if len(vv)!=20 or not np.isfinite(vv).all() or not (vv>0).all() or not np.isfinite(vol) or vol<=0:
+            missing_volume=True; continue
+        vr=float(vol/vv.mean())
+        if vr<1.5: continue
+        if not (c.iloc[j:]>=pivot).all(): continue
+        retest=j<len(q)-1 and .99*pivot<=low.iloc[-1]<=1.01*pivot
+        signal=(j==len(q)-1) or (retest and bullish)
+        # A close above pivot is not a permission to chase: require within 1% and <=1 ATR.
+        stop=(float(min(low.iloc[-1],pivot)) if retest else float(min(low.iloc[j],pivot)))*.998
+        floor=max(pivot,prev) if retest else pivot
+        cap=min(pivot*1.01,pivot+atr)
+        older=high.iloc[:j-20]; higher=older[older>max(pivot,last)]
+        resistance=float(higher.min()) if len(higher) else None
+        detail=f'上抜け日 {q.index[j].date()}／上抜け水準 {pivot:.2f}／10日値幅 {width*100:.2f}%／出来高 {vr:.2f}倍／'+('上抜け後の再接近' if retest else '上抜け当日' if j==len(q)-1 else '再接近待ち')
+        breaks.append(result(pivot,floor,cap,stop,resistance,detail,signal,'狭いもみ合い・20日高値突破・出来高確認。'+('上抜け当日または再接近から反発。' if signal else '上抜け水準への再接近・反発を待つ。')))
+    if breaks:
+        rank={'購入候補':0,'監視':1,'見送り':2}; out[names[1]]=min(breaks,key=lambda x:(rank[x['status']],abs(last-x['level'])))
+    else: out[names[1]]=empty('狭いもみ合い（10日幅8%以内）・直前20日高値超・陽線・出来高1.5倍を待つ。短縮取引日は新規上抜け判定外。','判定保留' if missing_volume else '待ち')
+    return out
 
-    if signal not in ("反発確認", "上抜け確認"):
-        return "判定保留", f"手法の状態「{signal}」に対応する判定がありません。"
-    if entry <= stop:
-        return "見送り", confirmed + " 想定買値が撤退価格以下のため、損失幅を設定できません。"
-    if cap and entry > cap:
-        return "見送り", confirmed + " 想定買値が設定した買値上限を超えています。"
-    if not fx:
-        return "判定保留", confirmed + " ドル円が取得できず、購入可能な株数を計算できません。"
-    if qty < unit:
-        return "見送り", confirmed + " 設定した現金・許容損失では最低売買単位を確保できません。"
-    return "購入条件成立", confirmed + " 想定買値・撤退価格・資金の条件も満たしています。"
+
+def entry13_assess(setup, entry, stop, cap, qty, unit, fx, trend_floor):
+    if setup['status']!='購入候補': return setup['status'],setup['reason']
+    if trend_floor is None: return '判定保留','週足・日足の必要価格が不足。'
+    floor=max(setup['floor'],trend_floor)
+    limit=min(setup['cap'],cap,stop/.95)
+    if setup['resistance'] is not None: limit=min(limit,(setup['resistance']+1.5*stop)/2.5)
+    if not (entry>trend_floor and floor<=entry<=limit and stop<=setup['stop']+1e-9 and stop<entry):
+        return '見送り',f'想定買値は {floor:.4f}〜{limit:.4f} の範囲・雲等より上、撤退価格は {setup["stop"]:.4f} 以下が必要。高値追い・狭すぎるStop・損失幅超過を禁止。'
+    if fx is None or not np.isfinite(fx) or fx<=0: return '判定保留','為替不足。'
+    if qty<unit: return '見送り','許容損失・資金に対して最低売買単位に届きません。'
+    return '購入条件成立',setup['reason']+f'／想定買値 {entry:.4f} は自動上限 {limit:.4f} 以内。翌営業日の始値と条件を再確認。'
 
 
-methods = ("押し目", "カップ上抜け")
-signals = (pull, handle)
-plans = {}
+st.subheader("第13版｜高値追いを防ぐ購入タイミング")
+st.caption("押し目は支持線へ引きつける。上抜けは十分な出来高と狭い値幅を確認し、上抜け水準から1%以内。両方とも確定足で判定し、上限を超えれば見送り。数値は独自の保守的な研究設定です。")
+methods = ("押し目", "好条件の上抜け")
+setups=entry13_setups(d,us)
+trend_floor=None
+if personal_trend:
+    vals=[personal_trend['dt'],personal_trend['wt'],personal_trend['ma50'],personal_trend['stage'].ma]
+    if np.isfinite(vals).all(): trend_floor=float(max(vals))
+plans={}
+entry_report=['【第13版・エントリー確認】']
+for name,setup in setups.items():
+    st.write(f"**{name}：{setup['status']}**　{setup['reason']}")
+    if setup['level'] is not None:
+        floor=max(setup['floor'],trend_floor) if trend_floor is not None else setup['floor']
+        st.write(f"支持・突破水準 {setup['level']:.2f}{currency}／買値下限 {floor:.2f}／自動上限 {setup['cap']:.2f}／構造的Stop上限 {setup['stop']:.2f}")
+        if floor>setup['cap']: st.warning('買値の許容範囲なし。無理に購入しない。')
+        elif r.Close>setup['cap']: st.info(f"終値が上限を超過。少なくとも {r.Close-setup['cap']:.2f}{currency} 下がる必要があります。下がっただけでは買わず、反発を再確認。")
+        st.caption(setup['detail']+'／上値抵抗参考 '+(f"{setup['resistance']:.2f}" if setup['resistance'] is not None else '対象期間に確認できる上値抵抗なし（上昇保証なし）'))
+    entry_report.append(f"{name}：{setup['status']}／{setup['reason']}／支持・突破 {setup['level']}／下限 {setup['floor']}／自動上限 {setup['cap']}／Stop上限 {setup['stop']}／上値抵抗 {setup['resistance']}／{setup['detail']}")
 with st.expander("取引計画の設定（必要な場合だけ変更）"):
-    st.caption("想定買値の初期値は分析日の終値です。撤退価格の初期値は押し目が直近10営業日の安値、カップ候補がある場合は取っ手の下限です。")
-    tabs = st.tabs(methods)
-    for method, signal, tab in zip(methods, signals, tabs):
+    st.caption("想定買値の初期値は終値。上限は自動計算され、手入力では引き下げのみ可能。Stopを構造上限より高くして購入可能にすることはできません。損失幅5%以内・既知の上値抵抗まで1.5R以上を確認します。")
+    tabs=st.tabs(methods)
+    for method,tab in zip(methods,tabs):
         with tab:
-            prefix = str((key, str(day), method))
-            entry = st.number_input("想定買値（"+currency+"）",min_value=.0001,value=float(r.Close),format="%.4f",key=prefix+"e")
-            default_stop = p["lower"] if method == "カップ上抜け" and p else d.Low.tail(10).min()
-            stop = st.number_input("撤退候補（"+currency+"・編集可）",min_value=.0001,value=float(default_stop),format="%.4f",key=prefix+"s")
-            cap = st.number_input("追いかけない買値上限（0＝未設定）",0.,value=0.,key=prefix+"c")
-            qty = size(entry, stop, fx, budget, risk, unit) if fx else 0
-            choice, reason = assess_method(method, signal, entry, stop, cap, qty)
-            plans[method] = (choice, reason, entry, stop, cap, qty)
+            setup=setups[method]; prefix=str((key,str(day),method,'v13'))
+            entry=st.number_input("想定買値（"+currency+"）",min_value=.0001,value=float(r.Close),format="%.4f",key=prefix+"e")
+            default_stop=setup['stop'] if setup['stop'] is not None else float(d.Low.tail(10).min())*.998
+            stop=st.number_input("撤退候補（"+currency+"）",min_value=.0001,value=max(.0001,float(default_stop)),format="%.4f",key=prefix+"s")
+            auto_cap=setup['cap'] if setup['cap'] is not None else 0.
+            manual_cap=st.number_input("追加の買値上限（0＝自動上限のみ）",min_value=0.,value=0.,format="%.4f",key=prefix+"c")
+            cap=min(auto_cap,manual_cap) if manual_cap>0 else auto_cap
+            if setup['cap'] is not None:
+                cap=min(cap,stop/.95)
+                if setup['resistance'] is not None: cap=min(cap,(setup['resistance']+1.5*stop)/2.5)
+            if setup['cap'] is not None: st.write(f'実効買値上限：{cap:.4f}{currency}（手入力Stop・上値抵抗・追加上限も反映）')
+            qty=size(entry,stop,fx,budget,risk,unit) if fx and np.isfinite(fx) and fx>0 and entry>stop else 0
+            choice,reason=entry13_assess(setup,entry,stop,cap,qty,unit,fx,trend_floor)
+            plans[method]=(choice,reason,entry,stop,cap,qty)
+            entry_report.append(f"{method}：{choice}／想定 {entry:.4f}／実効入力上限 {cap:.4f}／撤退 {stop:.4f}／{reason}")
+confirmation_report.extend(entry_report)
 
 # If the two methods tie, use the pullback plan first, matching their display order.
 priority = ["購入条件成立", "監視", "判定保留", "見送り", "待ち"]
@@ -2558,6 +2806,11 @@ daily_reason = reason
 if watch != "監視対象":
     choice = "判定保留" if watch == "判定保留" else "見送り"
     reason = weekly_reason
+# Final entry gate applies to both methods and all saved/copyable results.
+if any(v is False for v in confirmation_checks.values()) or any(v is None for v in confirmation_checks.values()):
+    blocked='、'.join(n+'：'+confirmation_text(v) for n,v in confirmation_checks.items() if v is not True)
+    choice='見送り' if any(v is False for v in confirmation_checks.values()) or watch=='監視対象外' else '判定保留'
+    reason='第12版・購入前確認：'+blocked+'。日足・資金の参考：'+daily_reason
 
 with overview:
     st.subheader(f"本日の総合判定　{choice}")
@@ -2572,7 +2825,9 @@ with overview:
         st.write(weekly_reason)
         for detail in weekly_details:
             st.caption(detail)
-    st.write(f"**② 日足の押し目｜{day} の安値と終値で確認**")
+    st.write(f"**② 第13版の購入タイミング｜{day}**")
+    for n, setup in setups.items(): st.write(f"{n}：{setup['status']}／{setup['reason']}")
+    st.caption("以下は従来の日足形状の参考表示。購入判定には新条件を使います。")
     if pull == "接近待ち":
         st.write("押し目の条件を待っています。")
         st.write(zone_lines[0] if zone_lines else no_zone)
@@ -2583,36 +2838,37 @@ with overview:
         st.write(f"押し目の価格帯に届き、終値 {r.Close:,.2f}{currency} が前日の高値 {d.High.iloc[-2]:,.2f}{currency} を超えました。")
     else:
         st.write(pull)
-    st.caption(f"もう一つの日足の手法（カップ上抜け）は「{handle}」です。")
+    st.caption(f"従来のカップ形状は「{handle}」（参考のみ）。新しい上抜け判定：{setups['好条件の上抜け']['status']}。")
     st.write(f"**③ 購入条件　{'成立' if choice == '購入条件成立' else '保留' if choice == '判定保留' else '未成立'}**")
     if watch == "監視対象":
-        st.write(f"**{method}**　{daily_reason}")
+        st.write(f"**{method}**　{reason}")
     else:
         st.write("週足の監視条件が確定すると購入候補になります。日足の状態は参考表示です。")
     with st.expander("日足の手法別判定と資金条件"):
         for name, (label, detail, *_) in plans.items():
             local_label = "日足・資金条件クリア" if label == "購入条件成立" else label
             st.write(f"**{name}：{local_label}**　{detail}")
-        st.caption("両方の手法が成立した場合、取引計画には押し目を表示します。")
-    st.caption("分析日の終値までのデータと設定した資金条件による判定です。RSとその20日平均は、市場と比べた強さを確認する参考表示です。")
+        st.caption("両方の新手法が成立した場合、押し目を優先します。旧押し目・カップ形状は参考表示です。")
+    st.caption("分析日の終値までのデータと設定した資金条件による判定です。第12版の雲・セクター・決算条件と第13版の買値上限を総合判定に反映します。")
 
-st.subheader(f"自動判定に対応する取引計画（{method}）")
+st.subheader(f"取引計画の参考試算（{method}）")
+if choice!="購入条件成立": st.warning("購入条件は成立していません。下の株数・価格は参考試算であり、購入指示ではありません。")
 target=entry+mult*(entry-stop) if entry>stop else None
 loss=qty*(entry-stop) if entry>stop else None
 if target and fx:
     st.write(f"想定買値 {entry:,.2f}{currency}　｜　撤退候補 {stop:,.2f}{currency}　｜　想定 {qty:,}株　｜　予定損失 {loss:,.2f}{currency}（{loss*fx:,.0f}円）　｜　目標 {target:,.2f}{currency}")
-st.caption("基準日の引け後の仮計画。実際の約定価格・手数料・為替で損益は変わります。目標は設定倍率からの試算です。")
+st.caption("基準日の引け後の仮計画。翌営業日には実際の始値・価格範囲・上昇条件・決算までの日数を再確認し、上限超過・下限割れなら見送り。指値を置くだけでは反発を確認できません。実際の約定価格・手数料・為替で損益は変わります。目標は設定倍率からの参考試算で、決算前の手仕舞い期限・Stopを優先します。")
 note = st.text_input("メモ（任意）", key=str((key, str(day), "note")))
 db=Path(__file__).with_name("plans.sqlite3")
 with sqlite3.connect(db) as conn:
     conn.execute("CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
     conn.execute("CREATE TABLE IF NOT EXISTS observations(symbol TEXT, day TEXT, demo INTEGER, method TEXT, result TEXT, PRIMARY KEY(symbol,day,demo,method,result))")
-    for observed_method,observed_signal in [("押し目",pull),("カップ上抜け",handle)]:
+    for observed_method,observed_signal in [("第13版・"+n,v["status"]) for n,v in setups.items()]:
         status=stage_text+"／"+observed_signal
         conn.execute("INSERT OR IGNORE INTO observations VALUES (?,?,?,?,?)",(symbol,str(day),0,observed_method,status))
     history=pd.read_sql_query("SELECT day AS 日付, method AS 手法, result AS 判定 FROM observations WHERE symbol=? AND demo=? AND day<=? ORDER BY day DESC",conn,params=(symbol,0,str(day)))
     if st.button("この日の計画を追記保存"):
-        record=dict(基準日=str(day),銘柄=symbol,市場=market,架空データ=False,手法=method,判断=choice,判断元="週足＋日足",週足終了日=week_end,週足根拠=weekly_reason,週足設定=f"{base_weeks}週・幅{max_width:g}％・出来高{min_volume:g}倍",理由=reason,メモ=note,段階=stage_text,押し目=pull,カップ=handle,買値=entry,上限=cap,撤退=stop,目標=target,株数=qty,資金=budget,許容損失率=risk,換算=fx,接近幅=band)
+        record=dict(基準日=str(day),銘柄=symbol,市場=market,架空データ=False,手法=method,判断=choice,判断元="第13版・週足＋日足＋雲＋セクター＋決算＋高値追い防止",追加確認=confirmation_report,週足終了日=week_end,週足根拠=weekly_reason,週足設定=f"{base_weeks}週・幅{max_width:g}％・出来高{min_volume:g}倍",理由=reason,メモ=note,段階=stage_text,押し目=pull,カップ=handle,買値=entry,上限=cap,撤退=stop,目標=target,株数=qty,資金=budget,許容損失率=risk,換算=fx,接近幅=band)
         conn.execute("INSERT INTO plans(data) VALUES (?)",(json.dumps(record,ensure_ascii=False),))
         st.success("計画を追記しました。")
     records=[json.loads(x[0]) for x in conn.execute("SELECT data FROM plans ORDER BY id DESC")]
@@ -2636,6 +2892,7 @@ report_lines = [
     f"想定買値：{entry:g}｜撤退候補：{stop:g}｜目標：{display_number(target)}（{currency}）",
     f"メモ：{note or '未記入'}",
 ]
+report_lines.extend(confirmation_report)
 if volume_notice: report_lines.append(volume_notice)
 if rs_summary:
     report_lines.append(rs_summary)
@@ -2705,7 +2962,7 @@ if records:
 with st.expander("判定ルールと過去日の見方"):
     st.write("""週足監視はワインスタインの考え方を数値化したアプリ独自の判定です。分析日時点で金曜日を迎えた週までを使います。金曜休場週は次の取引日以降に反映する保守的な方式です。取得開始週が月曜始まりでない場合は集計対象外です。
 直前の指定週数の高安の幅（最安値比）が設定以内で、前半と後半のそれぞれに高値が上側4分の1、安値が下側4分の1に届いたとき、もみ合い候補とします。週終値がその上限と30週線を上回り、30週線が前週比−0.1％以上、週出来高が直前10週平均の設定倍率以上なら監視開始です。週終値が旧上限を割る、30週線以下になる、または30週線が前週比−0.1％未満になると突入監視を解除します。別途、直近4確定週の終値が30週線より上で、30週線が4週前より上、前週比−0.1％以上なら上昇継続候補として監視します。いずれも日足と資金条件が必要です。
-購入条件成立には、週足の監視が有効で、次の日足の手法のいずれかと、想定買値・撤退価格・買値上限・最低売買単位の資金条件がそろう必要があります。
+購入条件成立には、週足・雲・所属セクター・決算日・資金条件と第13版の新エントリー条件が必須です。以下の旧押し目・カップ形状は参考表示のみです。
 押し目は安値が上向き20日線または上昇トレンドラインの設定幅以内に入り、その線以上で引けた日。さらに前日の高値を終値で超えると反発確認。谷は左右3本で確認した直近2点を使います。
 カップ候補は過去の高値から8〜45％下げ、右側高値が左側の±6％に戻り、上半分に5〜15日の取っ手がある形状の近似です。圧縮は前日のボリンジャーバンド幅がその前の最大120日で下位20％。上抜けは取っ手上限と左側高値を終値で超える判定です。
 RSは市場ETFとの価格比、CMF20は終値位置と出来高の補助指標。大口の身元は分かりません。
@@ -2757,7 +3014,8 @@ def beginner_summary():
             st.caption('過去の買い圧力が強くても、当日に大きな資金が流入したとは断定できません。')
     else:
         st.caption('当日の出来高倍率は未取得です。')
-    st.subheader('③ 押し目：あと何円・何ドル動けばよいか')
+    st.subheader('③ 従来の押し目参考と第13版の判定')
+    for n,setup in setups.items(): st.write(f"{n}：{setup['status']}／{setup['reason']}")
     st.write(f'終値：{r.Close:,.2f}{currency} ／ 安値：{r.Low:,.2f}{currency}')
     for z in zones:
         st.markdown(f"**{z['name']}：{z['level']:,.2f}{currency}**")
@@ -2771,7 +3029,7 @@ def beginner_summary():
     elif pull == '接近待ち':
         st.info('接近条件がまだ成立していません。価格帯と安値・終値の条件を確認します。')
     elif pull == '反発確認':
-        st.success('日足の反発条件は成立しています。週足と資金条件は別に確認します。')
+        st.info('従来の日足反発の参考条件は成立。新しいエントリー条件・週足・雲・セクター・決算・資金条件は別に確認します。')
     else:
         st.write(pull)
     # Price ladder uses a separate horizontal range for the nearest support.
@@ -2793,7 +3051,7 @@ def beginner_summary():
         </svg>'''
         embed_html('<body style="margin:0;background:white;font-family:system-ui">'+svg+'</body>',height=155)
     st.caption('前日高値と接近帯は翌営業日に更新されます。上の価格は固定の買い注文価格ではありません。')
-    st.write(f'別手法（カップ上抜け）：{handle}。{plans["カップ上抜け"][1]}')
+    st.write(f'新手法（好条件の上抜け）：{plans["好条件の上抜け"][1]}')
     st.subheader('④ 資金計画：実際に何株買える設定か')
     st.write(f'想定買値 {entry:,.2f}{currency} ／ 撤退候補 {stop:,.2f}{currency}')
     st.write(f'設定現金 {budget:,.0f}円 ／ 許容損失 {budget*risk/100:,.0f}円（{risk:g}％） ／ 売買単位 {unit}株')
@@ -2821,7 +3079,7 @@ def beginner_summary():
     if watch!='監視対象':
         st.write('まず週足のステージ判定を確認します。'+weekly_reason)
     else:
-        st.write(f'{method}：{daily_reason}')
+        st.write(f'{method}：{reason}')
         if qty<unit:
             st.write('さらに、最低売買単位を確保できる資金設定か確認してください。')
     st.caption('この診断は既存のルールと取得済みデータを整理したものです。外部サイトとの独立照合、将来の株価予測、実際の資金流入額の確認は行っていません。購入条件成立は利益を保証しません。')
@@ -3013,6 +3271,25 @@ def holding_section():
         st.error('第2ステージ限定ルール：'+stage2_label(strict_stage.stage)+'。'+('新規購入・追加購入禁止、翌営業日始値での撤退が研究上のルールです。' if pd.notna(strict_stage.stage) else '買い増し禁止。データ確認と保有リスクの確認が必要です。'))
         if not ((level>0 and close<=level) or (max_loss>0 and -pnl>=max_loss) or breached.any()):
             status='第2ステージ終了・撤退条件' if pd.notna(strict_stage.stage) else '第2ステージ判定保留・保有リスク確認'
+    # Earnings deadline and confirmed cloud deterioration are separate exit/warning rules.
+    if earn_deadline is None:
+        st.warning('決算日未確認：手仕舞い日を企業IRで確認してください。')
+        if status.startswith('保有継続候補'): status='決算日未確認・保有判断保留'
+    elif earn_remaining<=0:
+        st.error('決算前の手仕舞い期限に到達・超過：保有を続けず、実際の注文・取引可能日を確認。')
+        if not ((level>0 and close<=level) or breached.any() or not strict_stage_ok): status='決算前手仕舞い期限到達・超過'
+    elif earn_remaining<=2:
+        st.warning(f'決算前手仕舞い期限まであと {earn_remaining} 暦日。取引可能な日を確認してください。')
+    else: st.info(f'決算前手仕舞い期限：{earn_deadline}（あと {earn_remaining} 暦日）')
+    if personal_trend and any(personal_trend['checks'].get(n) is False for n in ('週足終値が雲の上','現在値が確定週の雲の上','日足終値が雲の上')):
+        st.warning('日足または週足の雲を下回る・雲の中に入る：上昇の裏付けが崩れた可能性。利益保護・早期手仕舞いを再確認。')
+        if status.startswith('保有継続候補'): status='雲の上昇条件悪化・早期手仕舞いを確認'
+    if personal_trend and any(personal_trend['checks'].get(n) is None for n in ('週足終値が雲の上','現在値が確定週の雲の上','日足終値が雲の上')) and status.startswith('保有継続候補'): status='雲の位置未確認・保有判断保留'
+    if selected_sector_trend and confirmation_status(selected_sector_trend['checks'])!='上昇確認済み':
+        st.warning('所属セクターの上昇条件がそろわなくなっています。保有リスクを再確認。')
+        if status.startswith('保有継続候補'): status='所属セクターの上昇条件悪化・保有リスク確認'
+    elif selected_sector_trend is None and status.startswith('保有継続候補'): status='所属セクター未確認・保有判断保留'
+    st.write('**保有の最終確認：'+status+'**')
     # Separate actual status triggers from supplementary trend observations.
     triggers = {'50日線（中期）','30週線（長期）','30週線の向き（前週比）','RS（市場との相対強度）','CMF20（売買圧力）'}
     warnings_now=[x for x in checks if x['項目'] in triggers and x['判定']=='警戒']
@@ -3053,6 +3330,10 @@ def holding_section():
         st.warning('次に確認すること：適用期間内に撤退条件に達した履歴があります。保有を続けた理由と現在のルールを確認してください。')
     elif not strict_stage_ok:
         st.warning('次に確認すること：第2ステージ条件外または不明。新規・追加購入は行わず、撤退計画・データを確認してください。')
+    elif earn_deadline is not None and earn_remaining<=0:
+        st.error('次に確認すること：決算前手仕舞い期限に到達・超過。実際の売却状況を確認。')
+    elif earn_deadline is None:
+        st.warning('次に確認すること：企業IRで決算日と手仕舞い期限を確認。')
     elif level<=0:
         st.warning('次に確認すること：損失を制限する撤退価格または許容損失を設定してください。')
     else:
@@ -3063,6 +3344,9 @@ def holding_section():
     c2.metric('含み損益',f'{pnl:+,.2f}{currency}',f'{(close/cost-1)*100:+.2f}％')
     if us and fx and np.isfinite(fx): st.caption(f'含み損益の参考円換算：{pnl*fx:+,.0f}円（購入時の為替差は含まない）')
     st.write(f'購入後の最高終値：{peak_now:,.2f}{currency} ／ 最高終値からの下落率：{(close/peak_now-1)*100:.2f}％')
+    recent_high=float(raw.High.tail(20).max())
+    st.write(f'直近20営業日の高値（参考）：{recent_high:,.2f}{currency} ／ 現在終値は高値比 {(close/recent_high-1)*100:+.2f}％')
+    st.caption('最高値の予測ではありません。含み利益がある場合も決算前の期限を優先し、雲・トレンドの悪化やStopを確認します。')
     st.write(f'利益保護開始の目安：{cost*(1+activation/100):,.2f}{currency} ／ '+('利益保護が作動済み' if active.iloc[-1] else '利益保護開始前'))
     if level>0:
         st.write(f'現在の撤退判定ライン：{level:,.2f}{currency}')
@@ -3106,6 +3390,6 @@ def holding_section():
     st.caption('終値判定は日中の逆指値注文ではありません。急落・窓開けで損失が拡大することがあります。手数料、税金、配当は含めません。過去の最高終値は取得した購入日以降のみを使用します。設定はこのセッション内で保持します。最低撤退価格は指定日から適用しますが、以前の設定履歴は保存しません。利益保護率を変更した場合は購入日からの再試算です。')
     summary='\n'.join(['【保有株の管理・相談】',f'{symbol}｜{day}｜購入日 {bought}',f'保有判定：{status}／新規購入判定：{choice}',f'株価状態：{trend}｜{trend_reason}',f'トレンド分析：調整済み終値 {trend_close:.2f}{currency}／確定週 {week_end}（損益・撤退は実際の終値）',f'最低撤退価格の適用開始日：{stop_date}',f'撤退ラインでの想定損益：{(level-cost)*shares:+.2f}{currency}' if level>0 else '撤退ライン未設定',f'平均購入価格 {cost:.2f}{currency}／保有 {shares}株／終値 {close:.2f}{currency}',f'含み損益 {pnl:+.2f}{currency}／最高終値 {peak_now:.2f}{currency}',f'最低撤退価格 {original_stop:.2f}（0は未設定）／利益保護開始 +{activation:g}％／最高終値から -{trail:g}％',f'現在の撤退判定ライン {level:.2f}{currency}（0は未設定）／許容損失 {max_loss:.2f}{currency}（0は未設定）',f'一部利益確定の検討利益率 {partial_gain:g}％（0は無効）',*notes,'【警戒の根拠・改善条件・撤退条件】',*check_report,'相談：保有継続・利益保護・撤退条件について教えてください。'])
     st.write('保有株の相談文（右上のコピー操作でChatGPTへ）')
-    st.code(summary,language=None)
+    st.code(summary+'\n'+'\n'.join(confirmation_report),language=None)
 
 holding_section()
