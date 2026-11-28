@@ -12,7 +12,7 @@ st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layo
 page=st.sidebar.radio("画面を切り替える",["売買計画・保有株管理","米国11セクター比較"],key="integrated_page")
 if page=="売買計画・保有株管理":
     st.title("第2ステージの売買計画")
-    st.caption("統合第7版：既存売買・保有管理と米国11セクター回復の裏付け")
+    st.caption("統合第8版：既存売買・保有管理と米国11セクター同時改善ウォッチ")
 market=st.sidebar.radio("市場",["米国株","日本株"]) if page=="売買計画・保有株管理" else "米国株"
 us=market=="米国株"
 import unicodedata
@@ -279,7 +279,7 @@ def sector_phase_metrics(f, prices, rs, ret, rel, t):
     return dict(close=last(p),ma20=last(p.rolling(20).mean()),ma50=last(p.rolling(50).mean()),ma200=last(p.rolling(200).mean()),
                 wclose=last(wp),wma=last(wm),w1=pct(last(wm),last(wm,1)),w4=pct(last(wm),last(wm,4)),above4=above4,
                 ret5=last(ret[5][t]),ret20=last(ret[20][t]),rs20=last(rel[20][t]),gap=pct(last(ratio),last(avg)),delta=last(delta),
-                longrs=last(longrs),cmf=last(cm),cmf_delta=last(cm)-last(cm,5),week=str(wp.index[-1].date()) if len(wp) else 'なし')
+                longrs=last(longrs),longrs_delta4=(last(longrs)-last(longrs,4)) if len(longrs)>=5 and longrs.iloc[-5:].notna().all() else np.nan,longrs_base4=last(longrs,4),longrs_week4=str(longrs.index[-5].date()) if len(longrs)>=5 else "なし",cmf=last(cm),cmf_delta=last(cm)-last(cm,5),week=str(wp.index[-1].date()) if len(wp) else 'なし')
 
 
 def sector_phase_display(table, metrics):
@@ -678,10 +678,13 @@ def market_recovery_metrics(frame,prices,ret,macro_rows_):
     # Hysteresis: do not restart the observation on repeated -8% crossings.
     # Once started, keep the episode until the rolling drawdown is above -3%.
     start=None; active=False; end=None
+    episode=pd.Series(False,index=idx)
     for d,x in dd.items():
         if not np.isfinite(x): continue
+        was_active=active
         if active and x>-3: active=False; end=d
         if not active and bool(crossing.loc[d]): start=d; active=True; end=None
+        episode.loc[d]=was_active or active
     if start is not None and start<idx[max(0,len(idx)-60)]:
         start=None; active=False; end=None
     normal=pd.Series([not us_short_session(d) for d in idx],index=idx)
@@ -693,12 +696,18 @@ def market_recovery_metrics(frame,prices,ret,macro_rows_):
     span=f.High-f.Low; location=(f.Close-f.Low)/span.where(span>0)
     # Daily panic proxy; only test after drawdown already visible that day.
     valid=normal & vr.notna() & daily.notna() & dd.notna() & location.notna()
-    shock=valid & (dd<=-8) & (daily<=-2) & (vr>=1.5)
-    reversal=valid & (dd<=-8) & (daily>=1.5) & (vr>=1.2) & (location>=.7)
+    shock_valid=normal & vr.notna() & daily.notna() & dd.notna()
+    shock=shock_valid & (dd<=-8) & (daily<=-2) & (vr>=1.5)
+    # A rebound can itself lift drawdown above -8%; keep eligibility during the episode.
+    context=episode | (prev<=-8) | (dd<=-8)
+    price_rebound=context & daily.notna() & (daily>=1.5)
+    volume_rebound=price_rebound & normal & vr.notna() & (vr>=1.2)
+    reversal=volume_rebound & location.notna() & (location>=.7)
     scope=idx[(idx>=start)&(idx<=end if end is not None else True)] if start is not None else idx[-30:]
     sh=shock.loc[scope]; rv=reversal.loc[scope]
     lastshock=sh.index[sh][-1] if sh.any() else None
     lastreversal=rv.index[rv][-1] if rv.any() else None
+    rebound_days=price_rebound.loc[scope]; volume_days=volume_rebound.loc[scope]
     # Low is an observed low so far, not a confirmed trough or hindsight signal.
     low=f.Low.loc[scope].dropna(); low_day=low.idxmin() if len(low) else None
     low_value=float(low.loc[low_day]) if low_day is not None else np.nan
@@ -715,7 +724,7 @@ def market_recovery_metrics(frame,prices,ret,macro_rows_):
     elif a>0: state='短期反発・回復条件を観察'
     elif active or b<0: state='下落への警戒継続'
     else: state='方向確認待ち'
-    return dict(state=state,dd=dd,start=start,active=active,low_day=low_day,low_value=low_value,rebound=rebound,lastshock=lastshock,lastreversal=lastreversal,shock=shock,reversal=reversal,valid=valid,scope=scope,checks=checks,vr=vr,ecount=ecount,evalid=len(evalid),ups=ups,count=count)
+    return dict(state=state,dd=dd,start=start,active=active,low_day=low_day,low_value=low_value,rebound=rebound,lastshock=lastshock,lastreversal=lastreversal,shock=shock,reversal=reversal,valid=valid,shock_valid=shock_valid,price_rebound=price_rebound,volume_rebound=volume_rebound,rebound_days=rebound_days.index[rebound_days],volume_days=volume_days.index[volume_days],location=location,scope=scope,checks=checks,vr=vr,ecount=ecount,evalid=len(evalid),ups=ups,count=count)
 
 
 # ---------- 早期回復の進み具合：既存の4条件と2日連続ルールを共用 ----------
@@ -816,6 +825,7 @@ def recovery_watch_display(prices,ret,rel,metrics):
     parts.append('</svg>'); sector_svg(''.join(parts),h+4)
     st.caption('数字は成立条件数（0〜4）。×は不足。4が2営業日連続で確認済みになります。色・条件数は上昇確率ではありません。')
     lines.extend(recovery_evidence_display(table,metrics))
+    lines.extend(recovery_direction_display(table,metrics))
     return lines
 
 
@@ -946,6 +956,90 @@ def recovery_evidence_display(watch, metrics):
     return lines
 
 
+# ---------- 複数指標の同時改善：水準と変化を分けて観察 ----------
+DIRECTION_AXES=(('条件数','前日差',1.0),('短期RS','RS勢い',1.0),('長期RS','長期RS4週差',1.0),('CMF','CMF5日差',.02))
+
+
+def direction_flag(value, threshold):
+    if not np.isfinite(value): return '不足'
+    if value>=threshold: return '改善'
+    if value<=-threshold: return '悪化'
+    return '横ばい'
+
+
+def recovery_direction_metrics(watch, metrics):
+    records=[]
+    for _,r in watch.iterrows():
+        v=metrics.get(r.ETF,{})
+        rec=dict(ETF=r.ETF,業種=r.業種,短期状態=r.状態,成立数=r.成立数,前日差=r.前日差,
+                 RS勢い=r.RS勢い,長期RS=v.get('longrs',np.nan),長期RS4週差=v.get('longrs_delta4',np.nan),
+                 長期RS比較元=v.get('longrs_base4',np.nan),確定週=v.get('week','なし'),比較週=v.get('longrs_week4','なし'),
+                 CMF=v.get('cmf',np.nan),CMF5日差=v.get('cmf_delta',np.nan),**{'20日株価':v.get('ret20',np.nan)},
+                 次の確認=r.次の確認)
+        flags=[direction_flag(rec[key],th) for _,key,th in DIRECTION_AXES]
+        for (label,_,_),flag in zip(DIRECTION_AXES,flags): rec[label+'方向']=flag
+        good=flags.count('改善'); bad=flags.count('悪化'); known=4-flags.count('不足')
+        rec.update(改善数=good,悪化数=bad,比較可能=known)
+        levels=[rec['成立数'],rec['20日株価'],rec['長期RS'],rec['CMF']]
+        weak=[]
+        if np.isfinite(levels[0]) and levels[0]<4: weak.append('短期4条件未完成')
+        if np.isfinite(levels[1]) and levels[1]<=0: weak.append('20日株価が非プラス')
+        if np.isfinite(levels[2]) and levels[2]<=0: weak.append('長期RSが平均以下')
+        if np.isfinite(levels[3]) and levels[3]<-.05: weak.append('売り圧力優勢')
+        rec['弱さ']='／'.join(weak) or ('なし' if all(np.isfinite(x) for x in levels) else '不明')
+        if known<4 or not all(np.isfinite(x) for x in levels): status='判定保留'
+        elif good>=3 and bad==0 and weak: status='弱さ残る・複数改善候補'
+        elif good>=3 and bad==0: status='複数改善・水準も良好'
+        elif good>=2 and bad>0: status='改善と悪化が混在'
+        elif good>=2: status='部分改善'
+        elif bad>=2: status='複数悪化・警戒'
+        else: status='方向確認待ち'
+        rec['診断']=status
+        l=rec['長期RS']; ld=rec['長期RS方向']
+        rec['長期診断']=('判定保留' if not np.isfinite(l) or ld=='不足' else ('平均超' if l>0 else '平均以下')+'・'+('改善' if ld=='改善' else '鈍化' if ld=='悪化' and l>0 else '悪化' if ld=='悪化' else 'ほぼ横ばい'))
+        rec['次の観察']='／'.join([r.次の確認]+(['20日株価をプラスへ'] if '20日株価が非プラス' in weak else [])+(['長期RSを0%超へ'] if '長期RSが平均以下' in weak else [])+(['CMFを−0.05以上へ'] if '売り圧力優勢' in weak else [])+(['CMF +0.05超も確認'] if np.isfinite(rec['CMF']) and rec['CMF']<=.05 else [])+(['悪化項目の改善を確認'] if bad else []))
+        records.append(rec)
+    return pd.DataFrame(records).sort_values(['比較可能','改善数','悪化数','成立数','RS勢い','ETF'],ascending=[False,False,True,False,False,True],na_position='last')
+
+
+def recovery_direction_display(watch,metrics):
+    from html import escape
+    table=recovery_direction_metrics(watch,metrics)
+    st.markdown('**複数指標の同時改善ウォッチ｜まだ弱い段階から変化を発見**')
+    st.caption('4つの変化：短期成立数の前日差±1、20日RS変化率の5日前差±1pt、長期RSの4確定週前差±1pt、CMFの5日前差±0.02。境界を含みます。各期間は異なり、同じ日に改善が始まったことを意味しません。')
+    lines=['【複数指標の同時改善ウォッチ】成立数前日差±1／20日RS勢い±1pt／長期RS4確定週差±1pt／CMF5日差±0.02（独自参考基準）']
+    for status in ('弱さ残る・複数改善候補','複数改善・水準も良好','部分改善','改善と悪化が混在','複数悪化・警戒','方向確認待ち','判定保留'):
+        names='、'.join(table.loc[table.診断==status,'ETF']+' '+table.loc[table.診断==status,'業種']) or '該当なし'
+        text=status+'：'+names; st.write(text); lines.append(text)
+    h=44+len(table)*43
+    parts=[f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 {h}" width="100%" height="{h}" style="max-width:680px;display:block;margin:auto;color:#111">']
+    for x,label in [(4,'ETF'),(100,'条件数'),(162,'短期RS'),(224,'長期RS'),(286,'CMF'),(338,'改善')]:
+        parts.append(f'<text x="{x}" y="16" font-size="11" text-anchor="{"start" if x==4 else "middle"}">{label}</text>')
+    for i,(_,r) in enumerate(table.iterrows()):
+        y=30+i*43
+        parts.append(f'<rect x="2" y="{y-5}" width="356" height="40" fill="{"#f8fafc" if i%2==0 else "white"}"/><text x="4" y="{y+10}" font-size="12" font-weight="bold">{escape(r.ETF)}</text><text x="4" y="{y+24}" font-size="9">{escape(r.業種)}</text>')
+        for j,(label,key,_) in enumerate(DIRECTION_AXES):
+            x=100+j*62; flag=r[label+'方向']; val=r[key]
+            bg,fg,arrow={'改善':('#fee2e2','#991b1b','↑'),'悪化':('#d1fae5','#166534','↓'),'横ばい':('#e5e7eb','#475569','→'),'不足':('#e5e7eb','#475569','?')}[flag]
+            number=format(val,'+.0f' if j==0 else '+.3f' if j==3 else '+.2f') if np.isfinite(val) else '不足'
+            parts.append(f'<rect x="{x-28}" y="{y-2}" width="56" height="29" rx="3" fill="{bg}"/><text x="{x}" y="{y+9}" font-size="10" text-anchor="middle" fill="{fg}">{arrow}</text><text x="{x}" y="{y+22}" font-size="10" text-anchor="middle" fill="{fg}">{number}</text>')
+        label=f'{r.改善数}/4' if r.比較可能==4 else f'{r.改善数}/{r.比較可能}*'
+        parts.append(f'<text x="338" y="{y+16}" text-anchor="middle" font-size="11" font-weight="bold">{label}</text>')
+    parts.append('</svg>'); sector_svg(''.join(parts),h+4)
+    st.caption('赤↑＝改善、緑↓＝悪化、灰→＝ほぼ横ばい、?＝不足。*は比較可能項目のみ。長期RS・短期RSは同じSPY基準の関連指標であり、4項目は独立した証拠ではありません。')
+    st.caption('弱さ残る候補：4変化のうち3以上改善・悪化なし、かつ短期4条件未完成、20日株価非プラス、長期RS平均以下、CMF売り優勢のいずれか。欠損時は判定保留。上昇確率・購入順位ではありません。')
+    def fmt(x,p): return format(x,p) if np.isfinite(x) else '不足'
+    for _,r in table.iterrows():
+        changes='／'.join(f'{label} {fmt(r[key],"+.0f" if j==0 else "+.3f" if j==3 else "+.2f")}（{r[label+"方向"]}）' for j,(label,key,_) in enumerate(DIRECTION_AXES))
+        detail=f'{r.ETF} {r.業種}｜{r.診断}｜改善 {r.改善数}・悪化 {r.悪化数}／比較可能 {r.比較可能}/4｜{changes}｜短期 {fmt(r.成立数,".0f")}/4・20日株価 {fmt(r["20日株価"],"+.2f")}%｜長期RS {fmt(r.長期RS比較元,"+.2f")}%（{r.比較週}）→ {fmt(r.長期RS,"+.2f")}%（{r.確定週}）（{r.長期診断}）｜CMF {fmt(r.CMF-r.CMF5日差,"+.3f")} → {fmt(r.CMF,"+.3f")}｜残る弱さ {r.弱さ}｜次 {r.次の観察}'
+        lines.append(detail)
+        with st.expander(f'{r.ETF} {r.業種}｜{r.診断}（改善{r.改善数}・悪化{r.悪化数}）'):
+            st.write(changes); st.write(f'長期RS：{fmt(r.長期RS比較元,"+.2f")}%（{r.比較週}）→ {fmt(r.長期RS,"+.2f")}%（{r.確定週}）／{r.長期診断}')
+            st.write(f'CMF：{fmt(r.CMF-r.CMF5日差,"+.3f")} → {fmt(r.CMF,"+.3f")}（{cmf_label(r.CMF)}）')
+            st.write('残る弱さ：'+r.弱さ); st.write('次：'+r.次の観察)
+    return lines
+
+
 def early_sector_signals(prices,ret,rel,start):
     # A new observation is confirmed on the SECOND consecutive eligible day, not backdated.
     if start is None: return pd.DataFrame()
@@ -980,15 +1074,24 @@ def market_recovery_display(data,prices,ret,rel,rows,metrics):
     text=f'観察区間の最安値 {date(m["low_day"])} {m["low_value"]:.2f}ドル／そこから現在まで {fmt(m["rebound"])}%。安値は現時点での記録であり底打ち確定ではない。'
     st.write(text); lines.append(text)
     if m['start'] is None: st.caption('急落開始日を検出できない場合、急落・反発日は直近30本のみの参考。')
-    text=f'売り集中候補日：{date(m["lastshock"])}／大きな反発候補日：{date(m["lastreversal"])}（判定可能 {int(m["valid"].loc[m["scope"]].sum())}/{len(m["scope"])}本）'
+    def dates_text(values): return '、'.join(date(x) for x in values) or '未検出'
+    text=f'売り集中候補日：{date(m["lastshock"])}／大幅反発（価格）候補日：{dates_text(m["rebound_days"])}／出来高を伴う反発：{dates_text(m["volume_days"])}／強い反発確認：{date(m["lastreversal"])}'
     st.write(text); lines.append(text)
-    for label,event in [('売り集中',m['lastshock']),('大きな反発',m['lastreversal'])]:
-        if event is not None:
-            change=prices.SPY.pct_change(fill_method=None).loc[event]*100
-            detail=f'{label}候補 {date(event)}：SPY日次 {change:+.2f}%／通常日出来高比 {m["vr"].loc[event]:.2f}倍／60日高値比 {m["dd"].loc[event]:+.2f}%'
-            st.write(detail); lines.append(detail)
-    st.caption('売り集中候補：60日高値比−8%以下、日次−2%以下、出来高1.5倍以上。反発候補：同じ下落率条件、日次+1.5%以上、出来高1.2倍以上、終値が日中値幅の上30%以内。出来高は過去20通常取引日の平均。短縮取引日は除外。60日高値は毎日更新され、古い高値が計算範囲外になると下落率も改善することがあります。未検出は「起きなかった」の証明ではありません。')
-    lines.append('売り集中・反発の条件は独自基準。短縮取引日を除外。')
+    text=f'売り集中の判定可能 {int(m["shock_valid"].loc[m["scope"]].sum())}/{len(m["scope"])}本。強い反発の全指標がそろう日 {int(m["valid"].loc[m["scope"]].sum())}/{len(m["scope"])}本。'
+    st.caption(text); lines.append(text)
+    events=sorted(set(m['rebound_days'])|({m['lastshock']} if m['lastshock'] is not None else set()))
+    for event in events:
+        change=prices.SPY.pct_change(fill_method=None).loc[event]*100
+        label='売り集中' if m['shock'].loc[event] else '強い反発確認' if m['reversal'].loc[event] else '出来高を伴う反発' if m['volume_rebound'].loc[event] else '大幅反発（価格のみ）'
+        vol=m['vr'].loc[event]; loc=m['location'].loc[event]
+        detail=f'{label}候補 {date(event)}：SPY日次 {change:+.2f}%／通常日出来高比 {fmt(vol)}倍／終値位置 {fmt(loc*100)}%（安値0・高値100）／60日高値比 {m["dd"].loc[event]:+.2f}%'
+        if us_short_session(event): detail+='／短縮取引：出来高判定対象外'
+        elif not np.isfinite(vol): detail+='／出来高不足'
+        elif not np.isfinite(loc): detail+='／終値位置不足'
+        st.write(detail); lines.append(detail)
+    text='売り集中：60日高値比−8%以下・日次−2%以下・通常日出来高1.5倍以上。反発：急落観察中（終了日を含む）または前日/当日が−8%以下で日次+1.5%以上。出来高1.2倍以上なら出来高を伴う反発、終値が日中値幅の上30%以内なら強い反発確認。短縮取引日は価格反発のみ判定。出来高比較は過去20通常取引日。独自基準であり、底打ちを保証しません。'
+    st.caption(text); lines.append(text)
+    st.caption('60日高値は毎日更新されます。未検出は「起きなかった」の証明ではありません。')
     with st.expander('市場の下落率グラフ',expanded=True):
         chart=pd.DataFrame({'60日高値比（%）':m['dd'].tail(90),'急落参考線':-8.,'回復参考線':-3.})
         st.line_chart(chart)
@@ -1033,6 +1136,7 @@ def market_recovery_display(data,prices,ret,rel,rows,metrics):
 
 def sector_dashboard(anchor, now):
     st.title('米国11セクター｜強弱・資金の動き')
+    st.caption('統合第8版｜複数指標の同時改善ウォッチ')
     st.caption('SPYを米国大型株市場の基準として、配当調整済み日足を比較します。実際のETF資金流入額ではありません。')
     through=min(anchor,confirmed_through(now,'SPY'))
     period=st.radio('比較期間（営業日）',[5,20,60],index=1,horizontal=True,key='sector_period')
