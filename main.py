@@ -10,6 +10,7 @@ from engine import indicators,evaluate,size
 
 st.set_page_config(page_title="日米株｜第2ステージ研究ノート",layout="wide")
 st.title("第2ステージの売買計画")
+st.caption("改訂版：確定週足統一・上昇継続判定・保有警戒の段階化")
 market=st.sidebar.radio("市場",["米国株","日本株"])
 us=market=="米国株"
 import unicodedata
@@ -124,18 +125,33 @@ with st.sidebar.expander("ステージ判定（週足の監視条件）"):
     max_width = st.number_input("もみ合いの最大値幅（％）", 1.0, 60.0, 20.0)
     min_volume = st.number_input("上抜け週の最低出来高倍率", 1.0, 5.0, 1.5, step=0.1)
 
+WEEK_SLOPE_TOL = 0.001  # +/-0.1%, independent research setting
+
+def completed_weeks(daily, as_of):
+    """Conservative boundary: only Friday-labelled weeks ending by last observed day."""
+    daily = daily.loc[:pd.Timestamp(as_of)]
+    if daily.empty:
+        return daily.resample("W-FRI").last()
+    boundary = min(pd.Timestamp(as_of), daily.index[-1])
+    grouped = daily.resample("W-FRI")
+    weeks = grouped.agg({"High":"max", "Low":"min", "Close":"last"})
+    vol = daily.Volume.where(daily.Volume > 0).resample("W-FRI")
+    weeks["Volume"] = vol.sum(min_count=1).where(vol.count() == grouped.size())
+    weeks = weeks.loc[:boundary].copy()
+    if daily.index[0].weekday() != 0:
+        weeks = weeks.iloc[1:]
+    return weeks
+
+def weekly_ma(daily, day):
+    return completed_weeks(daily, day).Close.rolling(30, min_periods=30).mean()
+
 def weekly_watch(daily, as_of, base_weeks, max_width, min_volume, currency):
     """Replay completed weeks so a qualified breakout survives later normal-volume weeks."""
-    grouped = daily.resample("W-FRI")
-    weeks = grouped.agg({"High": "max", "Low": "min", "Close": "last"})
-    valid_volume = daily.Volume.where(daily.Volume > 0).resample("W-FRI")
-    weeks["Volume"] = valid_volume.sum(min_count=1).where(valid_volume.count() == grouped.size())
-    weeks = weeks.loc[:pd.Timestamp(as_of)].copy()
-    # The first downloaded week may start in the middle of a trading week.
-    if daily.index[0].weekday() != 0 and not weeks.empty:
-        weeks = weeks.iloc[1:]
+    weeks = completed_weeks(daily, as_of)
     weeks["ma"] = weeks.Close.rolling(30).mean()
     weeks["prev_ma"] = weeks.ma.shift()
+    weeks["ma4"] = weeks.ma.shift(4)
+    weeks["above4"] = (weeks.Close > weeks.ma).rolling(4).sum() == 4
     weeks["upper"] = weeks.High.shift().rolling(base_weeks).max()
     weeks["lower"] = weeks.Low.shift().rolling(base_weeks).min()
     recent = base_weeks - base_weeks // 2
@@ -160,7 +176,7 @@ def weekly_watch(daily, as_of, base_weeks, max_width, min_volume, currency):
             details = []
             continue
         details = [f"週終値 {w.Close:,.2f}{currency} ／ 30週線 {w.ma:,.2f}{currency}（前週 {w.prev_ma:,.2f}）"]
-        if active and (w.Close <= w.ma or w.Close < active["upper"] or w.ma < w.prev_ma):
+        if active and (w.Close <= w.ma or w.Close < active["upper"] or w.ma < w.prev_ma * (1-WEEK_SLOPE_TOL)):
             active = None
         if active is None:
             width = 100 * (w.upper / w.lower - 1)
@@ -177,20 +193,28 @@ def weekly_watch(daily, as_of, base_weeks, max_width, min_volume, currency):
                 missing.append(f"週終値で上限 {w.upper:,.2f}{currency} を超えるのを待つ")
             if w.Close <= w.ma:
                 missing.append("週終値が30週線以下")
-            if w.ma < w.prev_ma:
-                missing.append("30週線が前週より下向き")
-            if missing:
-                state, reason = "監視対象外", "。".join(missing) + "。"
-            elif pd.isna(ratio):
-                state, reason = "判定保留", "上抜け週または比較期間の出来高が不足しています。"
+            if w.ma < w.prev_ma * (1-WEEK_SLOPE_TOL):
+                missing.append("30週線が前週比−0.1％未満")
+            if pd.isna(ratio):
+                missing.append("週出来高の比較データ不足")
             elif ratio < min_volume:
-                state, reason = "監視対象外", f"価格は上抜けましたが、週出来高 {ratio:.2f}倍が設定の{min_volume:g}倍に届いていません。"
+                missing.append(f"週出来高 {ratio:.2f}倍が設定 {min_volume:g}倍未満")
+            details.append("突入条件：" + ("／".join(missing) if missing else "すべて成立"))
+            continuation = (pd.notna(w.ma4) and w.above4 and w.ma > w.ma4
+                            and w.ma >= w.prev_ma*(1-WEEK_SLOPE_TOL))
+            details.append(f"継続条件：直近4確定週の終値が30週線より上 {'成立' if w.above4 else '未成立'}／30週線4週前比 {((w.ma/w.ma4-1)*100):+.2f}％（必要：0％超）／前週比 {((w.ma/w.prev_ma-1)*100):+.2f}％（必要：−0.1％以上）")
+            if missing:
+                if continuation:
+                    state, reason = "監視対象", "上昇継続候補（突入の確認とは別）。直近4確定週が30週線より上、30週線が4週前より上で前週比−0.1％以上。突入未成立項目：" + "／".join(missing)
+                else:
+                    state = "判定保留" if pd.isna(ratio) or pd.isna(w.ma4) else "監視対象外"
+                    reason = "突入・継続条件がそろいません。" + "／".join(missing)
             else:
                 active = dict(date=w.Index.date(), upper=w.upper, ratio=ratio)
         if active:
             state = "監視対象"
             reason = (f"{active['date']} 終了週に上限 {active['upper']:,.2f}{currency}を突破"
-                      f"（週出来高 {active['ratio']:.2f}倍）。週終値は旧上限以上・30週線より上で、30週線は横ばい以上です。")
+                      f"（週出来高 {active['ratio']:.2f}倍）。突入確認済み・上昇維持。週終値は旧上限以上・30週線より上、30週線は前週比−0.1％以上です。")
     week_label = str(weeks.index[-1].date()) if len(weeks) else "なし"
     return state, reason, week_label, details
 
@@ -441,7 +465,7 @@ new ResizeObserver(draw).observe(canvas);draw();
 """
 currency = "ドル" if us else "円"
 watch, weekly_reason, week_end, weekly_details = weekly_watch(
-    d, min(max(day, anchor), cutoff), base_weeks, max_width, min_volume, currency
+    d, day, base_weeks, max_width, min_volume, currency
 )
 overview = st.container()
 with overview.expander("週足（しゅうあし）と日足（ひあし）の読み方"):
@@ -462,6 +486,8 @@ zone_lines = [
     f"{z['position']}。{z['status']}。" for z in zones
 ]
 stage_text = f"週足：{watch}"
+if day.weekday() != 4:
+    st.caption(f"週足は {week_end} 終了週まで。分析日 {day} の未確定週は除外します。金曜休場週は翌取引日以降に反映する保守的な方式です。")
 st.caption(f"20日線接近：{'あり' if mhit else 'なし'}　／　谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}　／　前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}")
 st.write(f"**日足の押し目までの距離**　{day} の終値 {r.Close:,.2f}{currency} ／ 安値 {r.Low:,.2f}{currency}")
 for detail in zone_lines or [no_zone]:
@@ -498,24 +524,29 @@ def compare_prices(stock, market_close, sessions, previous_us_close=False):
     return pairs
 
 
-def relative_context(daily, market_close, as_of, previous_us_close=False):
-    # Use identical date alignment to the daily RS chart, and only completed weeks.
-    daily = daily.loc[:pd.Timestamp(as_of)]
-    market_close = market_close.loc[:pd.Timestamp(as_of)]
-    paired = compare_prices(daily.Close, market_close, len(daily), previous_us_close)
-    if len(paired) < 2:
-        return pd.Series(dtype=float), pd.Series(dtype=float), []
-    ratio = paired.stock / paired.market
-    weekly = ratio.resample("W-FRI").last().loc[:pd.Timestamp(as_of)]
-    if len(weekly) and paired.index[0].weekday() != 0:
-        weekly = weekly.iloc[1:]
-    mansfield = (weekly / weekly.rolling(52, min_periods=52).mean() - 1) * 100
+def cmf20(daily):
     # CMF is based on the position of the close within the daily range, weighted by volume.
     volume = daily.Volume.where(daily.Volume > 0)
     span = daily.High - daily.Low
     multiplier = ((2 * daily.Close - daily.High - daily.Low) / span.where(span > 0)).where(span != 0, 0)
     multiplier = multiplier.where(span >= 0).clip(-1, 1)
     cmf = (multiplier * volume).rolling(20, min_periods=20).sum() / volume.rolling(20, min_periods=20).sum()
+    return cmf
+
+
+def relative_context(daily, market_close, as_of, previous_us_close=False):
+    # Use identical date alignment to the daily RS chart, and only completed weeks.
+    daily = daily.loc[:pd.Timestamp(as_of)]
+    market_close = market_close.loc[:pd.Timestamp(as_of)]
+    paired = compare_prices(daily.Close, market_close, len(daily), previous_us_close)
+    if len(paired) < 2:
+        return pd.Series(dtype=float), cmf20(daily), []
+    ratio = paired.stock / paired.market
+    weekly = ratio.resample("W-FRI").last().loc[:min(pd.Timestamp(as_of), paired.index[-1])]
+    if len(weekly) and paired.index[0].weekday() != 0:
+        weekly = weekly.iloc[1:]
+    mansfield = (weekly / weekly.rolling(52, min_periods=52).mean() - 1) * 100
+    cmf = cmf20(daily)
     r = paired.iloc[-1]
     lines = []
     if paired.index[-1] != daily.index[-1]:
@@ -660,11 +691,11 @@ if len(pairs)>=2:
 else:
     st.caption("比較できる終値が2日分そろうと、価格比較とRSを表示します。")
 if len(pairs) >= 2:
-    mansfield, cmf, relative_lines = relative_context(d, bench_close, min(max(day, anchor), cutoff), prior_us)
+    mansfield, cmf, relative_lines = relative_context(d, bench_close, day, prior_us)
     st.markdown("**市場との比較・出来高から見た現在の状態**")
     for sentence in relative_lines:
         st.write(sentence)
-    st.caption("判定は参考情報です。CMFの±0.05はノイズを減らすための本アプリの設定であり、売買条件には加えていません。")
+    st.caption("CMFの±0.05は独自設定です。新規購入の必須条件ではなく、保有中の警戒判定には使用します。")
     st.markdown("**長期の相対強度：マンスフィールドRS（週足）**")
     if mansfield.notna().any():
         graph = mansfield.tail(52).to_frame("マンスフィールドRS（％）")
@@ -682,7 +713,9 @@ if len(pairs) >= 2:
     else:
         st.info("有効な出来高を含む20日分の日足が必要です。")
 volume_ratio = f"{r['出来高比']:.2f}倍" if pd.notna(r['出来高比']) else "未取得"
-cmf_text = f"{r.CMF:+.2f}" if pd.notna(r.CMF) else "未取得"
+cmf_daily = cmf20(d)
+cmf_current = float(cmf_daily.iloc[-1]) if len(cmf_daily) and pd.notna(cmf_daily.iloc[-1]) else np.nan
+cmf_text = f"{cmf_current:+.2f}" if pd.notna(cmf_current) else "未取得"
 st.write(f"出来高：過去20日平均比 {volume_ratio}　｜　CMF20：{cmf_text}")
 fx=1.
 if us:
@@ -824,7 +857,7 @@ report_lines = [
     f"20日線接近：{'あり' if mhit else 'なし'}｜谷の線：{'未成立' if line is None else '接近' if lhit else '成立・距離あり'}｜接近幅：{band:g}％",
     f"終値：{r.Close:.2f}{currency}｜安値：{r.Low:.2f}｜前日高値：{d.High.iloc[-2]:.2f}",
     f"20日線：{display_number(r.MA20)}｜50日線：{display_number(r.MA50)}｜200日線：{display_number(r.MA200)}",
-    f"前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}｜出来高比：{display_number(r['出来高比'])}倍｜CMF20：{display_number(r.CMF)}",
+    f"前日のバンド幅：{'収縮' if squeeze else '収縮判定外'}｜出来高比：{display_number(r['出来高比'])}倍｜CMF20：{display_number(cmf_current)}",
     f"自動判定：{choice}｜手法：{method}｜理由：{reason}",
     f"想定買値：{entry:g}｜撤退候補：{stop:g}｜目標：{display_number(target)}（{currency}）",
     f"メモ：{note or '未記入'}",
@@ -895,8 +928,8 @@ if records:
     st.dataframe(log,hide_index=True)
     st.download_button("計画表をCSV保存",log.to_csv(index=False).encode("utf-8-sig"),"plans.csv")
 with st.expander("判定ルールと過去日の見方"):
-    st.write("""週足監視はワインスタインの考え方を数値化したアプリ独自の判定です。分析日時点で金曜日を迎えた週までを使います。金曜休場の週は金曜以降に週が確定したものとして扱います。取得開始週が月曜始まりでない場合は集計対象外です。
-直前の指定週数の高安の幅（最安値比）が設定以内で、前半と後半のそれぞれに高値が上側4分の1、安値が下側4分の1に届いたとき、もみ合い候補とします。週終値がその上限と30週線を上回り、30週線が前週以上、週出来高が直前10週平均の設定倍率以上なら監視開始です。週終値が旧上限を割る、30週線以下になる、または30週線が前週より下がると監視を解除します。再開には新しい上抜けが必要です。
+    st.write("""週足監視はワインスタインの考え方を数値化したアプリ独自の判定です。分析日時点で金曜日を迎えた週までを使います。金曜休場週は次の取引日以降に反映する保守的な方式です。取得開始週が月曜始まりでない場合は集計対象外です。
+直前の指定週数の高安の幅（最安値比）が設定以内で、前半と後半のそれぞれに高値が上側4分の1、安値が下側4分の1に届いたとき、もみ合い候補とします。週終値がその上限と30週線を上回り、30週線が前週比−0.1％以上、週出来高が直前10週平均の設定倍率以上なら監視開始です。週終値が旧上限を割る、30週線以下になる、または30週線が前週比−0.1％未満になると突入監視を解除します。別途、直近4確定週の終値が30週線より上で、30週線が4週前より上、前週比−0.1％以上なら上昇継続候補として監視します。いずれも日足と資金条件が必要です。
 購入条件成立には、週足の監視が有効で、次の日足の手法のいずれかと、想定買値・撤退価格・買値上限・最低売買単位の資金条件がそろう必要があります。
 押し目は安値が上向き20日線または上昇トレンドラインの設定幅以内に入り、その線以上で引けた日。さらに前日の高値を終値で超えると反発確認。谷は左右3本で確認した直近2点を使います。
 カップ候補は過去の高値から8〜45％下げ、右側高値が左側の±6％に戻り、上半分に5〜15日の取っ手がある形状の近似です。圧縮は前日のボリンジャーバンド幅がその前の最大120日で下位20％。上抜けは取っ手上限と左側高値を終値で超える判定です。
@@ -1047,34 +1080,40 @@ def holding_rules(history, cost, original_stop, activation, trail, effective_dat
 
 
 def holding_trend(raw, day, rs_weak, cmf_value):
+    raw = raw.loc[:pd.Timestamp(day)]
     close = float(raw.Close.iloc[-1])
     m20 = raw.Close.rolling(20).mean()
     m50 = raw.Close.rolling(50).mean()
-    weeks = raw.Close.resample('W-FRI').last().loc[:pd.Timestamp(day)]
-    m30 = weeks.rolling(30).mean()
+    m30 = weekly_ma(raw, day)
     if len(m20)<25 or len(m50)<55 or len(m30)<31 or not all(np.isfinite(x) for x in [m20.iloc[-1],m20.iloc[-6],m50.iloc[-1],m50.iloc[-6],m30.iloc[-1],m30.iloc[-2]]):
         return '判定保留（移動平均データ不足）', '必要な日足・確定週足が不足しています。'
     short, medium, long = m20.iloc[-1], m50.iloc[-1], m30.iloc[-1]
     weak_medium = close < medium and m50.iloc[-1] < m50.iloc[-6]
-    weak_long = close < long and m30.iloc[-1] < m30.iloc[-2]
+    weak_long = close < long and m30.iloc[-1] < m30.iloc[-2]*(1-WEEK_SLOPE_TOL)
     if weak_long or (weak_medium and close < long):
         return '上昇トレンド崩れの警戒', '中長期の支持と移動平均の方向が悪化しています。反発だけで上昇回復とは判断しません。'
-    if close < medium or close < long or m30.iloc[-1] < m30.iloc[-2] or rs_weak is True or (np.isfinite(cmf_value) and cmf_value < -.05):
-        return '上昇トレンド悪化に注意', '中長期の支持・相対強度・売買圧力のいずれかが弱くなっています。'
-    if m20.iloc[-1] > m20.iloc[-6] and m30.iloc[-1] >= m30.iloc[-2] and close >= medium and close >= long:
+    if rs_weak is None or not np.isfinite(cmf_value):
+        return '判定保留（市場・出来高データ不足）', 'RSまたはCMFが不足しています。'
+    flags = [close < medium, close < long, m30.iloc[-1] < m30.iloc[-2]*(1-WEEK_SLOPE_TOL), rs_weak is True, cmf_value < -.05]
+    count = sum(flags)
+    if count >= 2:
+        return '複数の悪化による警戒', f'中長期支持・長期線の方向・RS・CMFの警戒条件が{count}項目成立。'
+    if count == 1:
+        return '軽度の警戒', '警戒条件が1項目成立。単独ではトレンド崩壊と判断しません。'
+    if m20.iloc[-1] > m20.iloc[-6] and m30.iloc[-1] >= m30.iloc[-2]*(1-WEEK_SLOPE_TOL) and close >= medium and close >= long:
         if close <= short*1.02:
             return '通常の押し目候補', '20日線付近または下側ですが、50日線・30週線を維持し、短期線と長期線の方向は良好です。押し目の成功は未確定です。'
         return '上昇トレンド維持候補', '20日線より2％超上にあり、中長期の支持も維持しています。'
     return '方向確認待ち', '上昇維持と押し目の条件がそろっていません。'
 
 
-def holding_checklist(raw, day, rs_now, rs_avg, cmf_value, level, currency):
+def holding_checklist(raw, day, rs_now, rs_avg, cmf_value, level, currency, actual_close=None):
     """Same thresholds as holding_trend and holding_section; no future bars."""
     raw = raw.loc[:pd.Timestamp(day)]
     close = float(raw.Close.iloc[-1])
     m20 = raw.Close.rolling(20).mean()
     m50 = raw.Close.rolling(50).mean()
-    m30 = raw.Close.resample('W-FRI').last().loc[:pd.Timestamp(day)].rolling(30).mean()
+    m30 = weekly_ma(raw, day)
     rows = []
     def add(name, value, threshold, ok, recovery, warning):
         rows.append({'項目':name,'現在':value,'基準':threshold,'判定':'データ不足' if ok is None else '良好' if ok else '警戒', '改善・維持条件':recovery,'悪化条件':warning})
@@ -1094,10 +1133,18 @@ def holding_checklist(raw, day, rs_now, rs_avg, cmf_value, level, currency):
     price_line('20日線（短期）',at(m20)); price_line('50日線（中期）',at(m50)); price_line('30週線（長期）',at(m30))
     slope('20日線の向き（5営業日前比）',at(m20),at(m20,6),True)
     slope('50日線の向き（5営業日前比・参考）',at(m50),at(m50,6))
-    slope('30週線の向き（前週比）',at(m30),at(m30,2))
+    v, prev = at(m30), at(m30,2)
+    valid = np.isfinite(v) and np.isfinite(prev) and prev>0
+    change = (v/prev-1)*100 if valid else np.nan
+    threshold = prev*(1-WEEK_SLOPE_TOL) if valid else np.nan
+    add('30週線の向き（前週比）', f'{v:,.2f}{currency}（{change:+.2f}％）' if valid else '不明', f'前週 {prev:,.2f}{currency}／下限 {threshold:,.4f}{currency}' if valid else '不明', v>=threshold if valid else None, f'前週比−0.1％以上（参考 {threshold:,.4f}{currency}以上）' if valid else 'データ取得後に判定', '前週比−0.1％未満')
+    if valid and v>=threshold:
+        rows[-1]['判定']='横ばい（良好）' if v<=prev*(1+WEEK_SLOPE_TOL) else '上向き（良好）'
+
     valid=np.isfinite(rs_now) and np.isfinite(rs_avg) and rs_avg>0
     add('RS（市場との相対強度）',f'{rs_now:.2f}（平均比 {(rs_now/rs_avg-1)*100:+.2f}％）' if valid else '不明',f'20日平均 {rs_avg:.2f}' if valid else '不明',rs_now>=rs_avg if valid else None,'RSが20日平均以上','RSが20日平均未満')
     add('CMF20（売買圧力）',f'{cmf_value:+.3f}' if np.isfinite(cmf_value) else '不明','−0.05',cmf_value>=-.05 if np.isfinite(cmf_value) else None,'−0.05以上で売り圧力警戒を解除（+0.05超は買い圧力優勢）','−0.05未満')
+    close = close if actual_close is None else actual_close
     if level>0:
         add('設定した撤退ライン',f'{close:,.2f}{currency}',f'{level:,.2f}{currency}',close>level,f'終値が {level:,.2f}{currency} 超',f'終値が {level:,.2f}{currency} 以下で撤退条件成立')
     else:
@@ -1147,19 +1194,21 @@ def holding_section():
     rs_weak = None
     if len(pairs) and pairs.index[-1]==d.index[-1] and pd.notna(pairs.iloc[-1].rs_ma20):
         rs_weak = bool(pairs.iloc[-1].rs < pairs.iloc[-1].rs_ma20)
-    cmf_value = float(r.CMF) if pd.notna(r.CMF) else np.nan
-    trend, trend_reason = holding_trend(raw, day, rs_weak, cmf_value)
-    ma20=raw.Close.rolling(20).mean().iloc[-1]; ma50=raw.Close.rolling(50).mean().iloc[-1]
-    weekly = raw.Close.resample('W-FRI').last().loc[:pd.Timestamp(day)]
-    ma30=weekly.rolling(30).mean().iloc[-1] if len(weekly) else np.nan
+    cmf_value = cmf_current
+    trend, trend_reason = holding_trend(d, day, rs_weak, cmf_value)
+    trend_close=float(d.Close.iloc[-1])
+    ma20=d.Close.rolling(20).mean().iloc[-1]; ma50=d.Close.rolling(50).mean().iloc[-1]
+    weekly = weekly_ma(d, day)
+    ma30=weekly.iloc[-1] if len(weekly) else np.nan
+    st.caption(f'トレンド分析：新規購入と同じ調整済み株価（終値 {trend_close:.2f}{currency}）、確定週 {week_end}。損益・撤退は実際の終値を使用。')
     notes=[]
-    if pd.notna(ma20) and close < ma20: notes.append('終値が20日線を下回っています（短期警戒）')
-    if pd.notna(ma50) and close < ma50: notes.append('終値が50日線を下回っています（中期警戒）')
-    if pd.notna(ma30) and close < ma30: notes.append('終値が30週線を下回っています（長期警戒）')
+    if pd.notna(ma20) and trend_close < ma20: notes.append('終値が20日線を下回っています（短期警戒）')
+    if pd.notna(ma50) and trend_close < ma50: notes.append('終値が50日線を下回っています（中期警戒）')
+    if pd.notna(ma30) and trend_close < ma30: notes.append('終値が30週線を下回っています（長期警戒）')
     if len(pairs) and pairs.index[-1]==d.index[-1]:
         rel=pairs.iloc[-1]
         if pd.notna(rel.rs_ma20) and rel.rs<rel.rs_ma20: notes.append('RSが20日平均を下回っています（市場に対する弱さ）')
-    if pd.notna(r.CMF) and r.CMF < -.05: notes.append('CMF20が売り圧力優勢です')
+    if np.isfinite(cmf_value) and cmf_value < -.05: notes.append('CMF20が売り圧力優勢です')
     if max_loss>0 and -pnl>=max_loss: notes.append('現在の含み損が設定した許容損失に達しています')
     if level>0 and close<=level:
         status='撤退条件成立（終値基準）'; st.error(status)
@@ -1169,10 +1218,14 @@ def holding_section():
         status='過去に撤退条件成立・保有計画を再確認'; st.warning(status)
     elif level<=0:
         status='撤退価格未設定・保有判断保留'; st.warning(status)
-    elif notes or '警戒' in trend or '注意' in trend:
-        status='保有中の警戒・利益保護を再確認'; st.warning(status)
     elif '判定保留' in trend or rs_weak is None or not np.isfinite(cmf_value):
         status='保有判断保留・指標データ不足'; st.warning(status)
+    elif '崩れ' in trend:
+        status='上昇トレンド崩れの警戒・撤退計画を確認'; st.warning(status)
+    elif '警戒' in trend:
+        status=trend+'・利益保護を再確認'; st.warning(status)
+    elif notes and trend!='通常の押し目候補':
+        status='短期の警戒・利益保護を再確認'; st.warning(status)
     elif trend=='方向確認待ち':
         status='保有中の方向確認待ち'; st.warning(status)
     else:
@@ -1180,12 +1233,13 @@ def holding_section():
     rs_now = rs_avg = np.nan
     if len(pairs) and pairs.index[-1]==d.index[-1]:
         rs_now=float(pairs.iloc[-1].rs); rs_avg=float(pairs.iloc[-1].rs_ma20)
-    checks=holding_checklist(raw,day,rs_now,rs_avg,cmf_value,level,currency)
+    checks=holding_checklist(d,day,rs_now,rs_avg,cmf_value,level,currency,actual_close=close)
     # Separate actual status triggers from supplementary trend observations.
-    triggers = {'20日線（短期）','50日線（中期）','30週線（長期）','30週線の向き（前週比）','RS（市場との相対強度）','CMF20（売買圧力）'}
+    triggers = {'50日線（中期）','30週線（長期）','30週線の向き（前週比）','RS（市場との相対強度）','CMF20（売買圧力）'}
     warnings_now=[x for x in checks if x['項目'] in triggers and x['判定']=='警戒']
     st.subheader('なぜ警戒？ 何が改善すればよい？')
     if warnings_now:
+        st.write(f'警戒項目：{len(warnings_now)}件（項目数は確率ではありません）')
         for x in warnings_now:
             st.warning(f"{x['項目']}：{x['現在']} ／ 基準 {x['基準']}")
             st.write('改善条件：'+x['改善・維持条件'])
@@ -1207,13 +1261,13 @@ def holding_section():
             st.write('改善・維持：'+x['改善・維持条件'])
             st.write('悪化：'+x['悪化条件'])
     if '崩れ' in trend:
-        st.warning('崩れの警戒：終値が30週線を下回り、30週線が下向き、または終値が50日線・30週線を下回り50日線が下向きです。')
+        st.warning('崩れの警戒：終値が30週線を下回り、30週線が前週比−0.1％未満、または終値が50日線・30週線を下回り50日線が下向きです。')
     check_report=[f"{x['項目']}：{x['判定']}｜現在 {x['現在']}｜基準 {x['基準']}｜改善・維持 {x['改善・維持条件']}｜悪化 {x['悪化条件']}" for x in checks]
     st.subheader('初心者向け・保有株の総合診断')
     st.markdown(f'**株価の状態：{trend}**')
     st.write(trend_reason)
     if rs_weak is None or not np.isfinite(cmf_value): st.caption('RSまたはCMFが不足しています。株価による診断は参考です。')
-    st.caption('独自の目安：20日線から上方2％以内、50日線・30週線以上、20日線の5営業日前比が上昇、30週線が横ばい以上なら押し目候補。中長期線割れ・RS弱化・CMF売り圧力は警戒。撤退価格は株価状態より優先します。')
+    st.caption('独自の目安：20日線から上方2％以内、50日線・30週線以上、20日線の5営業日前比が上昇、30週線が前週比−0.1％以上なら押し目候補。中長期線割れ・RS弱化・CMF売り圧力は警戒。撤退価格は株価状態より優先します。')
     if level>0 and close<=level:
         st.error('次に確認すること：設定した撤退条件に到達。注文や実際の保有状況を確認してください。')
     elif breached.any():
@@ -1264,12 +1318,12 @@ def holding_section():
     st.line_chart(graph)
     st.subheader('今後確認する価格と理由')
     for label,value in [('20日線（短期）',ma20),('50日線（中期）',ma50),('30週線（長期）',ma30)]:
-        if pd.notna(value): st.write(f'{label}：{value:,.2f}{currency} ／ 終値は線の'+('上' if close>value else '下' if close<value else '同値')+f'（{(close/value-1)*100:+.2f}％）')
+        if pd.notna(value): st.write(f'{label}：{value:,.2f}{currency} ／ 終値は線の'+('上' if trend_close>value else '下' if trend_close<value else '同値')+f'（{(trend_close/value-1)*100:+.2f}％）')
         else: st.caption(label+'：データ不足')
     for note in notes: st.warning(note)
     if not notes: st.caption('取得できた警戒指標には該当なし。データ不足の指標は判定できません。')
     st.caption('終値判定は日中の逆指値注文ではありません。急落・窓開けで損失が拡大することがあります。手数料、税金、配当は含めません。過去の最高終値は取得した購入日以降のみを使用します。設定はこのセッション内で保持します。最低撤退価格は指定日から適用しますが、以前の設定履歴は保存しません。利益保護率を変更した場合は購入日からの再試算です。')
-    summary='\n'.join(['【保有株の管理・相談】',f'{symbol}｜{day}｜購入日 {bought}',f'保有判定：{status}／新規購入判定：{choice}',f'株価状態：{trend}｜{trend_reason}',f'最低撤退価格の適用開始日：{stop_date}',f'撤退ラインでの想定損益：{(level-cost)*shares:+.2f}{currency}' if level>0 else '撤退ライン未設定',f'平均購入価格 {cost:.2f}{currency}／保有 {shares}株／終値 {close:.2f}{currency}',f'含み損益 {pnl:+.2f}{currency}／最高終値 {peak_now:.2f}{currency}',f'最低撤退価格 {original_stop:.2f}（0は未設定）／利益保護開始 +{activation:g}％／最高終値から -{trail:g}％',f'現在の撤退判定ライン {level:.2f}{currency}（0は未設定）／許容損失 {max_loss:.2f}{currency}（0は未設定）',f'一部利益確定の検討利益率 {partial_gain:g}％（0は無効）',*notes,'【警戒の根拠・改善条件・撤退条件】',*check_report,'相談：保有継続・利益保護・撤退条件について教えてください。'])
+    summary='\n'.join(['【保有株の管理・相談】',f'{symbol}｜{day}｜購入日 {bought}',f'保有判定：{status}／新規購入判定：{choice}',f'株価状態：{trend}｜{trend_reason}',f'トレンド分析：調整済み終値 {trend_close:.2f}{currency}／確定週 {week_end}（損益・撤退は実際の終値）',f'最低撤退価格の適用開始日：{stop_date}',f'撤退ラインでの想定損益：{(level-cost)*shares:+.2f}{currency}' if level>0 else '撤退ライン未設定',f'平均購入価格 {cost:.2f}{currency}／保有 {shares}株／終値 {close:.2f}{currency}',f'含み損益 {pnl:+.2f}{currency}／最高終値 {peak_now:.2f}{currency}',f'最低撤退価格 {original_stop:.2f}（0は未設定）／利益保護開始 +{activation:g}％／最高終値から -{trail:g}％',f'現在の撤退判定ライン {level:.2f}{currency}（0は未設定）／許容損失 {max_loss:.2f}{currency}（0は未設定）',f'一部利益確定の検討利益率 {partial_gain:g}％（0は無効）',*notes,'【警戒の根拠・改善条件・撤退条件】',*check_report,'相談：保有継続・利益保護・撤退条件について教えてください。'])
     st.write('保有株の相談文（右上のコピー操作でChatGPTへ）')
     st.code(summary,language=None)
 
